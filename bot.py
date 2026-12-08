@@ -31,6 +31,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 SUPER_ADMIN_ID = int(os.environ.get("SUPER_ADMIN_ID", "0").strip() or 0)
 PORT = int(os.environ.get("PORT", "10000"))
+PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN muhit o'zgaruvchisi kiritilmagan!")
@@ -44,15 +45,21 @@ FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=64)
 
+UZ_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    "Accept-Language": "uz-UZ,uz;q=0.9,ru-RU;q=0.8,en-US;q=0.7",
+    "X-Forwarded-For": "84.54.73.12",
+    "X-Real-IP": "84.54.73.12",
+    "CF-IPCountry": "UZ"
+}
+
 HTTP = httpx.Client(
     http2=True,
-    timeout=httpx.Timeout(12.0, connect=3.5),
+    proxy=PROXY_URL,
+    timeout=httpx.Timeout(12.0, connect=4.0),
     limits=httpx.Limits(max_connections=120, max_keepalive_connections=60, keepalive_expiry=60.0),
     follow_redirects=True,
-    headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
-        "Accept-Language": "uz-UZ,uz;q=0.9,ru-RU;q=0.8,en-US;q=0.7"
-    }
+    headers=UZ_HEADERS
 )
 
 FAST_POOL = ThreadPoolExecutor(max_workers=40)
@@ -63,7 +70,6 @@ MAX_MEDIA_CACHE = 100_000
 MAX_SESSION_CACHE = 30_000
 QUERY_CACHE_TTL = 1800
 TOP_CACHE_TTL = 3600
-SUB_CACHE_TTL = 30
 
 MEM_LOCK = threading.RLock()
 MEM = {
@@ -623,7 +629,7 @@ def cleanup_old_downloads_worker():
             pass
 
 # ==========================================
-# 4. TILGA MOS AQLLI MUSIQA QIDIRUV ENGINE (O'ZBEK / RUS / INGLIZ / TURK / QOZOQ)
+# 4. TILGA MOS BLOKLANMAYDIGAN MUSIQA QIDIRUV ENGINE
 # ==========================================
 DIRECT_MP3_RAM = OrderedDict()
 
@@ -640,23 +646,17 @@ def _latin_to_cyrillic_uz(text: str) -> str:
     s = text.lower()
     for k in ("sh", "ch", "yo", "yu", "ya", "ye", "o'", "o‘", "g'", "g‘"):
         s = s.replace(k, UZ_CYR_MAP[k])
-    out = []
-    for ch in s:
-        out.append(UZ_CYR_MAP.get(ch, ch))
-    return "".join(out)
+    return "".join(UZ_CYR_MAP.get(ch, ch) for ch in s)
 
 def _build_query_variants(query: str):
-    """Qaysi tilda yozilganiga qarab mos va imlo variantlarini tuzadi"""
     q = " ".join(query.strip().split())
     ql = q.lower()
     variants = [q]
 
     has_cyrillic = bool(re.search(r"[а-яёўқғҳ]", ql))
-    # O'zbekcha xarakterli so'zlar yoki qo'shiqchilar
     is_uz_hint = bool(re.search(r"(o'|g'|sh|ch|jon|bek|xon|oyim|yor|sevgi|asalim|yuragim|muhammad|muhamad|jaloliddin|hamdam|konsta|rayhon|shoxrux|ulug|ozodbek|munisa|zohid|benom|ummin|yulduz)", ql))
 
     if not has_cyrillic:
-        # O'zbekcha ko'p uchraydigan imlo varianti: muhamadziyo <-> muhammadziyo
         fixed_double = re.sub(r"\bmuhamad", "muhammad", ql)
         if fixed_double != ql and fixed_double not in [v.lower() for v in variants]:
             variants.append(fixed_double)
@@ -690,7 +690,7 @@ def _score_relevance(item_title: str, query_variants: list) -> int:
 
 def _src_hitmotop_host(host: str, query: str, limit: int = 20):
     try:
-        r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.2)
+        r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.5)
         if r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -725,7 +725,7 @@ def _src_hitmotop_host(host: str, query: str, limit: int = 20):
 
 def _src_mp3party(query: str, limit: int = 15):
     try:
-        r = HTTP.get(f"https://mp3party.net/search?q={quote_plus(query)}", timeout=3.2)
+        r = HTTP.get(f"https://mp3party.net/search?q={quote_plus(query)}", timeout=3.5)
         if r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -761,7 +761,7 @@ def _src_mp3party(query: str, limit: int = 15):
 
 def _src_sefon(query: str, limit: int = 15):
     try:
-        r = HTTP.get(f"https://sefon.pro/search/{quote(query)}/", timeout=3.2)
+        r = HTTP.get(f"https://sefon.pro/search/{quote(query)}/", timeout=3.5)
         if r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -795,6 +795,42 @@ def _src_sefon(query: str, limit: int = 15):
     except Exception:
         return []
 
+def _src_audius(query: str, limit: int = 15):
+    """Hech qaysi davlat IP sini bloklamaydigan ochiq MP3 stream bazasi"""
+    try:
+        r = HTTP.get(
+            "https://discoveryprovider.audius.co/v1/tracks/search",
+            params={"query": query, "app_name": "TaronaUzBot"},
+            timeout=3.5
+        )
+        if r.status_code != 200:
+            return []
+        data = r.json().get("data") or []
+        out = []
+        for tr in data[:limit]:
+            tid = tr.get("id")
+            title = (tr.get("title") or "").strip()
+            artist = ((tr.get("user") or {}).get("name") or "").strip()
+            dur_sec = int(tr.get("duration") or 0)
+            if not tid or not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            mp3_url = f"https://discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=TaronaUzBot"
+            out.append({
+                "id": mp3_url,
+                "title": full,
+                "raw_title": title,
+                "performer": artist,
+                "url": mp3_url,
+                "duration": format_duration(dur_sec),
+                "dur_sec": dur_sec,
+                "referer": "https://audius.co/",
+                "source": "direct"
+            })
+        return out
+    except Exception:
+        return []
+
 def _src_itunes(query: str, country: str = "UZ", limit: int = 15):
     try:
         r = HTTP.get(
@@ -819,7 +855,7 @@ def _src_itunes(query: str, country: str = "UZ", limit: int = 15):
                 "title": full,
                 "raw_title": title,
                 "performer": artist,
-                "url": f"scsearch1:{full}",
+                "url": f"scsearch10:{full}",
                 "duration": format_duration(dur_sec),
                 "dur_sec": dur_sec,
                 "referer": "",
@@ -848,7 +884,7 @@ def _src_deezer(query: str, limit: int = 15):
                 "title": full,
                 "raw_title": title,
                 "performer": artist,
-                "url": f"scsearch1:{full}",
+                "url": f"scsearch10:{full}",
                 "duration": format_duration(dur_sec),
                 "dur_sec": dur_sec,
                 "referer": "",
@@ -869,13 +905,13 @@ def search_music(query: str):
     variants = _build_query_variants(clean_q)
     futs = []
     for v in variants:
-        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://uz.hitmotop.com", v, 20), 3.2))
-        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://rus.hitmotop.com", v, 15), 3.2))
-        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://eu.hitmotop.com", v, 15), 3.2))
-        futs.append((FAST_POOL.submit(_src_mp3party, v, 15), 3.2))
-        futs.append((FAST_POOL.submit(_src_sefon, v, 15), 3.2))
+        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://uz.hitmotop.com", v, 20), 3.5))
+        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://rus.hitmotop.com", v, 15), 3.5))
+        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://eu.hitmotop.com", v, 15), 3.5))
+        futs.append((FAST_POOL.submit(_src_mp3party, v, 15), 3.5))
+        futs.append((FAST_POOL.submit(_src_sefon, v, 15), 3.5))
 
-    # Apple Music (UZ regioni bilan) va Deezer zaxira sifatida
+    futs.append((FAST_POOL.submit(_src_audius, variants[0], 15), 3.5))
     futs.append((FAST_POOL.submit(_src_itunes, variants[0], "UZ", 15), 3.5))
     futs.append((FAST_POOL.submit(_src_deezer, variants[0], 15), 3.5))
 
@@ -889,13 +925,11 @@ def search_music(query: str):
                 if nk and nk not in seen:
                     seen.add(nk)
                     rel = _score_relevance(item["title"], variants)
-                    # Direct MP3 bazalarga ustunlik beramiz
                     src_bonus = 25 if item.get("source") == "direct" else 0
                     raw_pool.append((rel + src_bonus, item))
         except Exception:
             continue
 
-    # Eng mos qo'shiqlarni yuqoriga saralaymiz
     raw_pool.sort(key=lambda x: x[0], reverse=True)
     final_entries = [x[1] for x in raw_pool[:30]]
 
@@ -911,9 +945,14 @@ def _fetch_direct_mp3_bytes(item: dict):
         DIRECT_MP3_RAM.move_to_end(url)
         return DIRECT_MP3_RAM[url]
     try:
-        headers = {"Referer": item["referer"]} if item.get("referer") else {}
-        r = HTTP.get(url, headers=headers, timeout=10.0)
-        if r.status_code == 200 and len(r.content) > 35_000:
+        headers = {
+            "Referer": item.get("referer") or "https://uz.hitmotop.com/",
+            "Accept": "audio/mpeg,audio/*;q=0.9,*/*;q=0.8",
+            "Range": "bytes=0-"
+        }
+        r = HTTP.get(url, headers=headers, timeout=9.0)
+        ctype = (r.headers.get("content-type") or "").lower()
+        if r.status_code in (200, 206) and len(r.content) > 45_000 and "text/html" not in ctype:
             _lru_set(DIRECT_MP3_RAM, url, r.content, 180)
             return r.content
     except Exception:
@@ -928,7 +967,7 @@ def prefetch_top_results(entries: list):
     threading.Thread(target=_warm, daemon=True).start()
 
 # ==========================================
-# 5. MEDIA YUKLASH YORDAMCHILARI (SOUNDCLOUD + COBALT + HITMOTOP RESOLVER)
+# 5. MEDIA YUKLASH YORDAMCHILARI (DRM FILTR + O'ZBEKISTON GEO_BYPASS + COBALT)
 # ==========================================
 COBALT_ENDPOINTS = [
     "https://api.cobalt.tools/",
@@ -959,46 +998,80 @@ def _download_via_cobalt(url: str, mode: str = "video"):
             continue
     return None, None
 
+def _sc_no_drm_filter(info, *, incomplete):
+    dur = info.get("duration") or 0
+    if dur and dur < 35:
+        return "Preview track"
+    if info.get("drm"):
+        return "DRM protected"
+    return None
+
 def _download_sc_or_url_sync(target: str, base_path: str, mode: str = "audio"):
     with DOWNLOAD_SEMAPHORE:
-        ydl_opts = {
-            "outtmpl": f"{base_path}.%(ext)s",
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "ffmpeg_location": FFMPEG_BIN,
-            "socket_timeout": 12,
-            "retries": 2,
-            "geo_bypass": True,
-            "max_filesize": 49 * 1024 * 1024
-        }
-        if mode == "audio":
-            ydl_opts.update({
-                "format": "bestaudio/best",
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192"
-                }]
-            })
-        else:
-            ydl_opts.update({
-                "format": "best[ext=mp4][filesize<48M]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[filesize<48M]/best",
-                "merge_output_format": "mp4"
-            })
+        targets_to_try = [target]
+        if mode == "audio" and target.startswith("scsearch"):
+            q_clean = target.split(":", 1)[1].strip()
+            targets_to_try = [
+                f"scsearch10:{q_clean}",
+                f"ytsearch3:{q_clean} official audio"
+            ]
 
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(target, download=True)
-                if "entries" in info and info["entries"]:
-                    info = info["entries"][0]
-                title = info.get("title") or "Media"
-                dur = int(info.get("duration") or 0)
-                for fn in os.listdir("downloads"):
-                    if fn.startswith(os.path.basename(base_path)):
-                        return os.path.join("downloads", fn), title, dur
-        except Exception:
-            pass
+        for idx, cur_target in enumerate(targets_to_try):
+            ydl_opts = {
+                "outtmpl": f"{base_path}_{idx}.%(ext)s",
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "playlistend": 6,
+                "ignoreerrors": True,
+                "ffmpeg_location": FFMPEG_BIN,
+                "socket_timeout": 12,
+                "retries": 2,
+                "geo_bypass": True,
+                "geo_bypass_country": "UZ",
+                "http_headers": UZ_HEADERS,
+                "max_filesize": 49 * 1024 * 1024
+            }
+            if PROXY_URL:
+                ydl_opts["proxy"] = PROXY_URL
+
+            if mode == "audio":
+                ydl_opts.update({
+                    "format": "bestaudio/best",
+                    "match_filter": _sc_no_drm_filter,
+                    "postprocessors": [{
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192"
+                    }]
+                })
+            else:
+                ydl_opts.update({
+                    "format": "best[ext=mp4][filesize<48M]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[filesize<48M]/best",
+                    "merge_output_format": "mp4"
+                })
+
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(cur_target, download=True)
+                    if not info:
+                        continue
+                    if "entries" in info:
+                        valid_entries = [e for e in (info["entries"] or []) if e]
+                        info = valid_entries[0] if valid_entries else None
+                    if not info:
+                        continue
+                    title = info.get("title") or "Media"
+                    dur = int(info.get("duration") or 0)
+                    prefix = f"{os.path.basename(base_path)}_{idx}"
+                    for fn in os.listdir("downloads"):
+                        if fn.startswith(prefix) and not fn.endswith(".part"):
+                            full_p = os.path.join("downloads", fn)
+                            if os.path.getsize(full_p) > 30_000:
+                                return full_p, title, dur
+            except Exception:
+                continue
+
         return None, "Media", 0
 
 def download_file_turbo(target: str, base_path: str, mode: str = "audio"):
@@ -1786,6 +1859,7 @@ def get_country_top_songs(country_code: str):
         for q in c_info.get("queries", [])[:4]:
             futs.append(FAST_POOL.submit(_src_hitmotop_host, "https://uz.hitmotop.com", q, 10))
             futs.append(FAST_POOL.submit(_src_hitmotop_host, "https://rus.hitmotop.com", q, 10))
+            futs.append(FAST_POOL.submit(_src_audius, q, 8))
             futs.append(FAST_POOL.submit(_src_itunes, q, "UZ" if country_code == "uz" else "US", 10))
 
         for fut in futs:
@@ -2447,7 +2521,6 @@ def safe_animate_percent(chat_id: int, msg_id: int, label: str, stop_event: thre
             break
 
 def _resolve_direct_hit_for_meta(full_title: str):
-    """iTunes/Deezer natijasi tanlanganda Hitmotop/MP3Party/Sefon'dan tayyor MP3 havolasini topadi"""
     for host in ("https://uz.hitmotop.com", "https://rus.hitmotop.com", "https://eu.hitmotop.com"):
         hits = _src_hitmotop_host(host, full_title, limit=3)
         if hits:
@@ -2458,6 +2531,9 @@ def _resolve_direct_hit_for_meta(full_title: str):
     sf = _src_sefon(full_title, limit=2)
     if sf:
         return sf[0]
+    au = _src_audius(full_title, limit=2)
+    if au:
+        return au[0]
     return None
 
 def send_audio_fast(
@@ -2555,7 +2631,7 @@ def send_audio_fast(
 
     base_path = f"downloads/aud_{chat_id}_{int(time.time()*1000)}_{random.randint(10,99)}"
     aud_file = None
-    sc_target = url if url.startswith("scsearch") else f"scsearch1:{full_title}"
+    sc_target = url if url.startswith("scsearch") else f"scsearch10:{full_title}"
 
     try:
         aud_file, title, duration = download_file_turbo(sc_target, base_path, mode="audio")
@@ -2741,7 +2817,7 @@ def handle_shazam(message: types.Message):
 
             hits = search_music(full_track_name)
             chosen = hits[0] if hits else {
-                "url": f"scsearch1:{full_track_name}",
+                "url": f"scsearch10:{full_track_name}",
                 "title": full_track_name,
                 "raw_title": title,
                 "performer": subtitle,
@@ -3010,7 +3086,7 @@ def chosen_inline_audio_loader(chosen: types.ChosenInlineResult):
                 pass
 
     base_path = f"downloads/inl_{int(time.time()*1000)}_{random.randint(100,999)}"
-    sc_target = url if url.startswith("scsearch") else f"scsearch1:{title}"
+    sc_target = url if url.startswith("scsearch") else f"scsearch10:{title}"
     aud_file = None
     try:
         aud_file, dl_title, duration = download_file_turbo(sc_target, base_path, mode="audio")
