@@ -1,5 +1,7 @@
 pyTelegramBotAPI
-flask
-gunicorn
+psycopg2-binary
+yt-dlp
+imageio-ffmpeg
+shazamio
 httpx[http2]
 beautifulsoup4
