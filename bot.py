@@ -1,6 +1,6 @@
 # ==========================================
-# TARONA BOT - 0.000s ZERO-LATENCY EDITION (MUKAMMAL + ANTI-BLOCK)
-# 100% RAM-First (Auto-LRU) + Direct MP3 (Hitmotop/SoundCloud/Cobalt) + Shazam
+# TARONA BOT - ULTRA-FAST ZERO-LATENCY EDITION (100% ANTI-BLOCK + MULTI-MIRROR)
+# 0.000s RAM Cache + Parallel Race Download (Hitmotop/MP3Party/SoundCloud/Piped/Cobalt)
 # ==========================================
 import os
 import io
@@ -58,19 +58,20 @@ if not os.path.exists(FFMPEG_BIN):
 
 HTTP = httpx.Client(
     http2=True,
-    timeout=httpx.Timeout(10.0, connect=2.5),
-    limits=httpx.Limits(max_connections=100, max_keepalive_connections=50, keepalive_expiry=60.0),
+    timeout=httpx.Timeout(8.0, connect=2.5),
+    limits=httpx.Limits(max_connections=120, max_keepalive_connections=60, keepalive_expiry=60.0),
     headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
         "Accept-Language": "uz,ru;q=0.9,en;q=0.8"
     },
     follow_redirects=True
 )
 
-DOWNLOAD_SEMAPHORE = threading.Semaphore(24)
+DOWNLOAD_SEMAPHORE = threading.Semaphore(32)
 SUB_CHECK_POOL = ThreadPoolExecutor(max_workers=40)
-FAST_POOL = ThreadPoolExecutor(max_workers=40)
-YT_EXECUTOR = ThreadPoolExecutor(max_workers=12)
+FAST_POOL = ThreadPoolExecutor(max_workers=50)
+YT_EXECUTOR = ThreadPoolExecutor(max_workers=16)
 TOP_FETCH_LOCKS = {}
 PG_POOL = None
 
@@ -82,8 +83,8 @@ def get_bot_username() -> str:
     if not BOT_USERNAME_CACHE:
         try:
             me = bot.get_me()
-            if me and me.username:
-                BOT_USERNAME_CACHE = me.username.strip()
+            if me and getattr(me, "username", None):
+                BOT_USERNAME_CACHE = str(me.username).strip().lstrip("@")
         except Exception:
             pass
     return BOT_USERNAME_CACHE or "tarona_bot"
@@ -91,8 +92,8 @@ def get_bot_username() -> str:
 # ==========================================
 # 2. MINIMAL XOTIRALI 0.000s RAM XOTIRA (AUTO-LRU)
 # ==========================================
-MAX_MEDIA_CACHE = 3000
-MAX_TITLE_CACHE = 3000
+MAX_MEDIA_CACHE = 3500
+MAX_TITLE_CACHE = 3500
 MAX_SESSION_CACHE = 1500
 
 MEM_LOCK = threading.RLock()
@@ -129,8 +130,8 @@ INLINE_RESULTS_CACHE = OrderedDict()
 TOP_COUNTRY_CACHE = {}
 ADMIN_STATE = {}
 BROADCAST_STOP = False
-TOP_CACHE_TTL = 1200.0
-QUERY_CACHE_TTL = 1800.0
+TOP_CACHE_TTL = 1800.0
+QUERY_CACHE_TTL = 2400.0
 
 def _lru_set(od: OrderedDict, key, val, limit: int):
     if key in od:
@@ -143,32 +144,32 @@ TOP_COUNTRIES = [
     {
         "code": "uz", "flag": "🇺🇿",
         "name_uz": "O'zbekiston", "name_ru": "Узбекистан", "name_en": "Uzbekistan",
-        "fast_queries": ["uzbek hit 2026", "xamdam sobirov", "jaloliddin ahmadaliyev", "muhammadziyo"],
-        "yt_queries": ["yangi ozbek qoshiqlar 2026 official", "xamdam sobirov jaloliddin ahmadaliyev 2026"]
+        "fast_queries": ["uzbek hit 2026", "xamdam sobirov", "jaloliddin ahmadaliyev", "ozodbek nazarbekov"],
+        "sc_queries": ["uzbek music 2026", "xamdam sobirov"]
     },
     {
         "code": "ru", "flag": "🇷🇺",
         "name_uz": "Rossiya", "name_ru": "Россия", "name_en": "Russia",
         "fast_queries": ["русские хиты 2026", "macan", "anna asti"],
-        "yt_queries": ["русские хиты 2026 премьера клипа", "miyagi macan anna asti 2026"]
+        "sc_queries": ["russian hits 2026", "macan"]
     },
     {
         "code": "kz", "flag": "🇰🇿",
         "name_uz": "Qozog'iston", "name_ru": "Казахстан", "name_en": "Kazakhstan",
         "fast_queries": ["казахские песни 2026", "kairat nurtas", "sadraddin"],
-        "yt_queries": ["казахские песни 2026 жаңа әндер", "qazaq music 2026 official"]
+        "sc_queries": ["qazaq music 2026", "sadraddin"]
     },
     {
         "code": "tr", "flag": "🇹🇷",
         "name_uz": "Turkiya", "name_ru": "Турция", "name_en": "Turkey",
         "fast_queries": ["turkce pop 2026", "semicenk", "lvbel c5"],
-        "yt_queries": ["türkçe pop 2026 yeni şarkılar official", "semicenk lvbel c5 2026"]
+        "sc_queries": ["turkce pop 2026", "semicenk"]
     },
     {
         "code": "tj", "flag": "🇹🇯",
         "name_uz": "Tojikiston", "name_ru": "Таджикистан", "name_en": "Tajikistan",
         "fast_queries": ["сурудхои точики 2026", "shabnami surayo", "nigina amonqulova"],
-        "yt_queries": ["сурудхои нави точики 2026", "tajik music 2026 official"]
+        "sc_queries": ["tajik music 2026", "shabnami surayo"]
     }
 ]
 
@@ -371,7 +372,7 @@ def parse_url_buttons_text(raw_text: str):
             parts = line.rsplit("-", 1)
             btn_name = parts[0].strip()
             btn_url = normalize_tg_url(parts[1].strip())
-            if btn_name and btn_url.startswith(("http://", "https://")):
+            if btn_name and btn_url.startswith(("http://", "https://")) and len(btn_url) > 10:
                 markup.add(types.InlineKeyboardButton(text=btn_name[:45], url=btn_url))
                 added += 1
     return markup if added > 0 else None
@@ -547,7 +548,7 @@ def init_and_load_supabase():
 
             cur.execute("SELECT user_id, title, url FROM favorites ORDER BY id ASC")
             for uid, title, url in cur.fetchall():
-                MEM["favorites"].setdefault(uid, []).insert(0, {"title": title, "raw_title": title, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "direct" if url.endswith(".mp3") else "yt"})
+                MEM["favorites"].setdefault(uid, []).insert(0, {"title": title, "raw_title": title, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "direct" if url.endswith(".mp3") else "sc"})
 
             cur.execute("SELECT cache_key, file_id, media_type, title FROM media_cache LIMIT %s", (MAX_MEDIA_CACHE,))
             for ck, fid, mt, ttl in cur.fetchall():
@@ -690,12 +691,12 @@ def background_supabase_sync_worker():
         flush_sync_queue_to_supabase()
 
 # ==========================================
-# 4. 0.2s ANIQ QIDIRUV VA ANTI-BLOCK DIRECT MP3 YUKLASH
+# 4. ULTRA-TEZ QIDIRUV VA 100% ANTI-BLOCK MP3 YUKLASH
 # ==========================================
 def _src_hitmotop(query: str, limit: int = 12):
-    for host in ("https://uz.hitmotop.com", "https://rus.hitmotop.com"):
+    for host in ("https://uz.hitmotop.com", "https://rus.hitmotop.com", "https://eu.hitmotop.com"):
         try:
-            r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.5)
+            r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.0)
             if r.status_code != 200:
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
@@ -732,6 +733,68 @@ def _src_hitmotop(query: str, limit: int = 12):
             continue
     return []
 
+def _src_mp3party(query: str, limit: int = 10):
+    try:
+        r = HTTP.get(f"https://mp3party.net/search?q={quote_plus(query)}", timeout=3.0)
+        if r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for item in soup.select(".track, .song-item")[:limit]:
+            mp3 = item.get("data-url") or item.get("data-mp3")
+            if not mp3:
+                a_dl = item.select_one("a[href$='.mp3']")
+                if a_dl:
+                    mp3 = a_dl.get("href")
+            if not mp3 or not mp3.startswith("http"):
+                continue
+            title_el = item.select_one(".track__title, .song-title, a")
+            full = title_el.get_text(" ", strip=True) if title_el else query
+            out.append({
+                "id": mp3,
+                "title": full,
+                "raw_title": full,
+                "performer": "",
+                "url": mp3,
+                "duration": "",
+                "dur_sec": 0,
+                "referer": "https://mp3party.net/",
+                "source": "direct"
+            })
+        return out
+    except Exception:
+        return []
+
+def _src_deezer_meta(query: str, limit: int = 12):
+    """0.15 soniyada 100% aniq qo'shiq va ijrochi nomlarini beradi (hech qachon bloklanmaydi)."""
+    try:
+        r = HTTP.get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=2.5)
+        if r.status_code != 200:
+            return []
+        data = r.json().get("data") or []
+        out = []
+        for d in data:
+            title = (d.get("title") or "").strip()
+            artist = ((d.get("artist") or {}).get("name") or "").strip()
+            dur_sec = int(d.get("duration") or 0)
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            out.append({
+                "id": f"dz_{d.get('id')}",
+                "title": full,
+                "raw_title": title,
+                "performer": artist,
+                "url": f"scsearch1:{full}",
+                "duration": format_duration(dur_sec),
+                "dur_sec": dur_sec,
+                "referer": "",
+                "source": "sc"
+            })
+        return out
+    except Exception:
+        return []
+
 def _cookie_file_path():
     src = "cookies.txt" if os.path.exists("cookies.txt") else "/etc/secrets/cookies.txt"
     if os.path.exists(src):
@@ -748,9 +811,9 @@ def get_ydl_opts(mode: str = "audio", outtmpl: str = None):
         'no_warnings': True,
         'noplaylist': True,
         'nocheckcertificate': True,
-        'socket_timeout': 8,
-        'retries': 2,
-        'fragment_retries': 2,
+        'socket_timeout': 7,
+        'retries': 1,
+        'fragment_retries': 1,
         'skip_unavailable_fragments': True,
         'noprogress': True,
         'geo_bypass': True,
@@ -771,31 +834,16 @@ def get_ydl_opts(mode: str = "audio", outtmpl: str = None):
 
     opts['ffmpeg_location'] = FFMPEG_BIN
     if mode == "audio":
-        opts['format'] = (
-            'bestaudio[ext=m4a][acodec^=mp4a]/'
-            'bestaudio[ext=m4a]/'
-            'bestaudio[ext=webm]/'
-            'bestaudio/best'
-        )
+        opts['format'] = 'bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio/best'
         opts['postprocessors'] = []
     else:
-        opts['format'] = (
-            'best[height<=480][ext=mp4][vcodec^=avc1]/'
-            'best[height<=720][ext=mp4]/'
-            'best[ext=mp4]/'
-            'best'
-        )
+        opts['format'] = 'best[height<=480][ext=mp4]/best[height<=720][ext=mp4]/best[ext=mp4]/best'
     if outtmpl:
         opts['outtmpl'] = outtmpl
         opts['max_filesize'] = 48 * 1024 * 1024
-    if shutil.which("aria2c"):
-        opts['external_downloader'] = 'aria2c'
-        opts['external_downloader_args'] = {
-            'aria2c': ['-x', '16', '-s', '16', '-k', '1M', '--file-allocation=none', '--allow-overwrite=true']
-        }
     return opts
 
-def _yt_flat_search(search_expr: str, filter_mixes: bool = False):
+def _yt_or_sc_flat_search(search_expr: str, filter_mixes: bool = False):
     ydl_opts = get_ydl_opts(mode="search")
     ydl_opts['extract_flat'] = True
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -815,7 +863,6 @@ def _yt_flat_search(search_expr: str, filter_mixes: bool = False):
             dur = e.get('duration')
             if dur and int(dur) > 720:
                 continue
-
             if filter_mixes:
                 low_t = raw_title.lower()
                 if any(bad in low_t for bad in BANNED_MIX_WORDS):
@@ -823,16 +870,17 @@ def _yt_flat_search(search_expr: str, filter_mixes: bool = False):
                 if dur and int(dur) > 480:
                     continue
 
+            is_sc = "soundcloud.com" in url
             out.append({
                 'id': vid_id or url,
                 'title': raw_title,
                 'raw_title': raw_title,
-                'performer': "",
+                'performer': e.get('uploader') or "",
                 'url': url,
                 'duration': format_duration(dur),
                 'dur_sec': int(dur or 0),
                 'referer': "",
-                'source': 'yt'
+                'source': 'sc' if is_sc else 'yt'
             })
         return out
 
@@ -844,24 +892,30 @@ def search_music(query: str):
     if cached_q and (now - cached_q["ts"] < QUERY_CACHE_TTL):
         return cached_q["entries"]
 
-    f_hitmo = FAST_POOL.submit(_src_hitmotop, clean_q, 15)
-    f_yt = YT_EXECUTOR.submit(_yt_flat_search, f"ytsearch10:{clean_q} audio", False)
+    # 4 ta manbadan bir vaqtda (0.3s) parallel qidiruv
+    f_hitmo = FAST_POOL.submit(_src_hitmotop, clean_q, 12)
+    f_mp3p = FAST_POOL.submit(_src_mp3party, clean_q, 8)
+    f_deezer = FAST_POOL.submit(_src_deezer_meta, clean_q, 12)
+    f_sc = YT_EXECUTOR.submit(_yt_or_sc_flat_search, f"scsearch10:{clean_q}", False)
 
     combined = []
     seen = set()
 
-    try:
-        for item in (f_hitmo.result(timeout=3.5) or []):
-            nk = normalize_title_key(item['title'])
-            if nk and nk not in seen:
-                seen.add(nk)
-                combined.append(item)
-    except Exception:
-        pass
-
-    if len(combined) < 10:
+    for fut, tout in ((f_hitmo, 3.0), (f_mp3p, 2.5), (f_deezer, 2.5), (f_sc, 4.0)):
         try:
-            for item in (f_yt.result(timeout=5.0) or []):
+            for item in (fut.result(timeout=tout) or []):
+                nk = normalize_title_key(item['title'])
+                if nk and nk not in seen:
+                    seen.add(nk)
+                    combined.append(item)
+                if len(combined) >= 20:
+                    break
+        except Exception:
+            continue
+
+    if len(combined) < 6:
+        try:
+            for item in (_yt_or_sc_flat_search(f"ytsearch8:{clean_q} audio", False) or []):
                 nk = normalize_title_key(item['title'])
                 if nk and nk not in seen:
                     seen.add(nk)
@@ -873,15 +927,17 @@ def search_music(query: str):
 
     final_entries = combined[:20]
     if final_entries:
-        _lru_set(QUERY_RESULT_CACHE, q_key, {"ts": now, "entries": final_entries}, 500)
+        _lru_set(QUERY_RESULT_CACHE, q_key, {"ts": now, "entries": final_entries}, 600)
     return final_entries
 
-def _download_via_cobalt(target_url: str, mode: str = "audio"):
-    """YouTube/Instagram/TikTok bloklanganda Cobalt API orqali yuklash zaxirasi."""
-    instances = [
+def _download_via_cobalt_or_piped(target_url: str, mode: str = "audio"):
+    """YouTube/Instagram/TikTok blokini aylanib o'tish uchun Cobalt + Piped + Invidious zaxiralari."""
+    # 1. Cobalt API instansiyalari
+    cobalt_nodes = [
         "https://api.cobalt.tools/",
         "https://cobalt-api.kwiatekmiki.com/",
-        "https://cobalt.api.timelessnesses.me/"
+        "https://cobalt.api.timelessnesses.me/",
+        "https://co.wuk.sh/"
     ]
     payload = {
         "url": target_url,
@@ -890,19 +946,45 @@ def _download_via_cobalt(target_url: str, mode: str = "audio"):
         "videoQuality": "480"
     }
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    for api_url in instances:
+    for api_url in cobalt_nodes:
         try:
-            r = HTTP.post(api_url, json=payload, headers=headers, timeout=8.0)
+            r = HTTP.post(api_url, json=payload, headers=headers, timeout=6.0)
             if r.status_code != 200:
                 continue
             data = r.json()
             dl_url = data.get("url")
             if dl_url and dl_url.startswith("http"):
-                media_resp = HTTP.get(dl_url, timeout=25.0)
-                if media_resp.status_code == 200 and len(media_resp.content) > 40_000:
+                media_resp = HTTP.get(dl_url, timeout=20.0)
+                if media_resp.status_code == 200 and len(media_resp.content) > 35_000:
                     return media_resp.content, data.get("filename") or "Media"
         except Exception:
             continue
+
+    # 2. YouTube ID bo'lsa Piped API orqali to'g'ridan-to'g'ri audio stream olish
+    m_yt = re.search(r'(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})', target_url)
+    if m_yt and mode == "audio":
+        vid_id = m_yt.group(1)
+        piped_nodes = [
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.tokhmi.xyz",
+            "https://api.piped.yt"
+        ]
+        for pnode in piped_nodes:
+            try:
+                pr = HTTP.get(f"{pnode}/streams/{vid_id}", timeout=5.0)
+                if pr.status_code != 200:
+                    continue
+                streams = pr.json().get("audioStreams") or []
+                if streams:
+                    best_s = sorted(streams, key=lambda x: x.get("bitrate", 0), reverse=True)[0]
+                    s_url = best_s.get("url")
+                    if s_url:
+                        mr = HTTP.get(s_url, timeout=20.0)
+                        if mr.status_code == 200 and len(mr.content) > 35_000:
+                            return mr.content, pr.json().get("title") or "Audio"
+            except Exception:
+                continue
+
     return None, None
 
 def _prefetch_single_item(item: dict):
@@ -914,8 +996,8 @@ def _prefetch_single_item(item: dict):
         return
     try:
         headers = {"Referer": item["referer"]} if item.get("referer") else {}
-        r = HTTP.get(url, headers=headers, timeout=10.0)
-        if r.status_code == 200 and len(r.content) > 40_000:
+        r = HTTP.get(url, headers=headers, timeout=8.0)
+        if r.status_code == 200 and len(r.content) > 35_000:
             bio = io.BytesIO(r.content)
             bio.name = safe_mp3_filename(item.get("performer", ""), item.get("raw_title", item["title"]))
             sent = bot.send_audio(
@@ -980,7 +1062,7 @@ def _download_sync(url: str, base_path: str, mode: str = "audio"):
             return None, resolved_title or "Media", resolved_dur or 0
 
 def download_file_turbo(url: str, base_path: str, mode: str = "audio"):
-    return YT_EXECUTOR.submit(_download_sync, url, base_path, mode).result(timeout=160)
+    return YT_EXECUTOR.submit(_download_sync, url, base_path, mode).result(timeout=120)
 
 # ==========================================
 # 5. 0.000s RAM USER, FAOLLIK, CHIQQANLAR VA KESH
@@ -1055,7 +1137,7 @@ def toggle_favorite_db(user_id: int, title: str, url: str) -> bool:
                 favs.pop(i)
                 SYNC_QUEUE["fav_del"].append((user_id, url))
                 return False
-        favs.insert(0, {"title": clean_t, "raw_title": clean_t, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "direct" if url.endswith(".mp3") else "yt"})
+        favs.insert(0, {"title": clean_t, "raw_title": clean_t, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "direct" if url.endswith(".mp3") else "sc"})
         SYNC_QUEUE["fav_add"].append((user_id, clean_t, url))
         return True
 
@@ -1420,7 +1502,7 @@ def sub_keyboard(user_id: int, channels):
     markup = types.InlineKeyboardMarkup()
     for _, title, ch_type, url in channels:
         safe_url = normalize_tg_url(url)
-        if not safe_url or not safe_url.startswith(("http://", "https://")):
+        if not safe_url or not safe_url.startswith(("http://", "https://")) or len(safe_url) < 10:
             continue
         icon = "📩" if ch_type == "request" else ("🔒" if ch_type == "private" else "📢")
         markup.add(types.InlineKeyboardButton(text=f"{icon} {title}", url=safe_url))
@@ -1736,7 +1818,7 @@ def get_banner_ad_line() -> str:
 
 def get_ad_button():
     ad = pick_ad("button")
-    if ad and ad["url"] and ad.get("text"):
+    if ad and ad.get("url") and ad.get("text"):
         safe_url = normalize_tg_url(ad["url"])
         if safe_url.startswith(("http://", "https://")) and len(safe_url) > 10:
             return types.InlineKeyboardButton(text=ad["text"][:40], url=safe_url)
@@ -1754,7 +1836,7 @@ def send_home_menu(chat_id: int, user_id: int, is_private: bool):
     bot_username = get_bot_username()
     text = t(user_id, "start_msg", bot_user=esc(bot_username))
     markup = types.InlineKeyboardMarkup(row_width=2)
-    btn_inline = types.InlineKeyboardButton(text=t(user_id, "inline_try_btn"), switch_inline_query="")
+    btn_inline = types.InlineKeyboardButton(text=t(user_id, "inline_try_btn"), switch_inline_query=" ")
     btn_group = types.InlineKeyboardButton(text=t(user_id, "add_group"), url=f"https://t.me/{bot_username}?startgroup=true")
     markup.add(btn_inline, btn_group)
     ad_btn = get_ad_button()
@@ -1851,8 +1933,7 @@ def get_country_top_songs(country_code: str):
         seen = set()
 
         for q in c_info.get("fast_queries", []):
-            items = _src_hitmotop(q, 12)
-            for it in items:
+            for it in (_src_hitmotop(q, 10) or _src_deezer_meta(q, 10)):
                 nk = normalize_title_key(it["title"])
                 if nk and nk not in seen:
                     seen.add(nk)
@@ -1861,9 +1942,9 @@ def get_country_top_songs(country_code: str):
                 break
 
         if len(combined) < 10:
-            for q in c_info.get("yt_queries", []):
+            for q in c_info.get("sc_queries", []):
                 try:
-                    for it in _yt_flat_search(f"ytsearch10:{q}", filter_mixes=True):
+                    for it in _yt_or_sc_flat_search(f"scsearch10:{q}", filter_mixes=True):
                         nk = normalize_title_key(it["title"])
                         if nk and nk not in seen:
                             seen.add(nk)
@@ -2517,17 +2598,15 @@ def handle_admin_wizard(message: types.Message):
         )
 
 # ==========================================
-# 11. 10% -> 20% -> 30% ANIMATSIYA VA KO'P QATLAMLI AUDIO/VIDEO YUKLASH
+# 11. ULTRA-TEZ PARALLEL POYGA YUKLASH (25% -> 60% -> 90%)
 # ==========================================
 def safe_animate_percent(chat_id: int, msg_id: int, label: str, stop_event: threading.Event):
-    pct = 10
-    while not stop_event.wait(0.32):
-        pct = min(100, pct + 10)
+    for pct in (25, 55, 80, 95):
+        if stop_event.wait(0.75):
+            break
         try:
             bot.edit_message_text(f"<b>{label} {pct}%</b>", chat_id, msg_id, parse_mode="HTML")
         except Exception:
-            break
-        if pct >= 100:
             break
 
 def _try_direct_mp3_bytes(item: dict):
@@ -2536,12 +2615,62 @@ def _try_direct_mp3_bytes(item: dict):
         return None
     try:
         headers = {"Referer": item["referer"]} if item.get("referer") else {}
-        r = HTTP.get(url, headers=headers, timeout=10.0)
-        if r.status_code == 200 and len(r.content) > 40_000:
+        r = HTTP.get(url, headers=headers, timeout=8.0)
+        if r.status_code == 200 and len(r.content) > 35_000:
             return r.content
     except Exception:
         pass
     return None
+
+def _race_fetch_audio_bytes(item: dict):
+    """Bir vaqtda bir nechta manbadan MP3 olishga urinadi — kim birinchi topsa o'shanisi qaytadi!"""
+    full_title = item.get("title", "")
+    clean_q = clean_search_title(full_title)
+    url = item.get("url", "")
+
+    if item.get("source") == "direct":
+        b = _try_direct_mp3_bytes(item)
+        if b:
+            return b, item.get("performer"), item.get("dur_sec", 0)
+
+    def _task_hitmo():
+        hits = _src_hitmotop(clean_q, 2)
+        if hits:
+            b = _try_direct_mp3_bytes(hits[0])
+            if b:
+                return b, hits[0].get("performer"), hits[0].get("dur_sec", 0)
+        return None
+
+    def _task_mp3party():
+        hits = _src_mp3party(clean_q, 2)
+        if hits:
+            b = _try_direct_mp3_bytes(hits[0])
+            if b:
+                return b, None, 0
+        return None
+
+    def _task_cobalt():
+        if url.startswith("http") and item.get("source") != "direct":
+            b, _ = _download_via_cobalt_or_piped(url, mode="audio")
+            if b:
+                return b, item.get("performer"), item.get("dur_sec", 0)
+        return None
+
+    futs = []
+    if clean_q and clean_q != "Audio":
+        futs.append(FAST_POOL.submit(_task_hitmo))
+        futs.append(FAST_POOL.submit(_task_mp3party))
+    if url.startswith("http"):
+        futs.append(FAST_POOL.submit(_task_cobalt))
+
+    try:
+        for f in as_completed(futs, timeout=9.0):
+            res = f.result()
+            if res and res[0]:
+                return res
+    except Exception:
+        pass
+    return None, None, 0
 
 def send_audio_fast(
     chat_id: int,
@@ -2555,7 +2684,6 @@ def send_audio_fast(
     raw_title = item.get("raw_title") or full_title
     performer = item.get("performer") or None
     dur_sec = item.get("dur_sec") or 0
-    is_direct = (item.get("source") == "direct")
 
     cache_id = f"aud:{url}"
     cap_ad = get_caption_ad_line()
@@ -2612,31 +2740,20 @@ def send_audio_fast(
         daemon=True
     ).start()
 
-    # 1-BOSQICH: Agar to'g'ridan-to'g'ri MP3 link bo'lsa darhol yuklaymiz
-    mp3_bytes = _try_direct_mp3_bytes(item) if is_direct else None
-
-    # 2-BOSQICH: Agar YouTube natija tanlangan bo'lsa, Render IP blokini aylanib o'tish uchun avval Hitmotop'dan shu qo'shiq MP3 sini qidiramiz!
-    if not mp3_bytes and full_title and full_title != "Audio":
-        clean_t = clean_search_title(full_title)
-        alt_hits = _src_hitmotop(clean_t, 2)
-        if alt_hits:
-            mp3_bytes = _try_direct_mp3_bytes(alt_hits[0])
-            if mp3_bytes:
-                if not performer:
-                    performer = alt_hits[0].get("performer") or None
-                if not dur_sec:
-                    dur_sec = alt_hits[0].get("dur_sec") or 0
-
+    # 1-BOSQICH: Parallel tezkor poyga (Hitmotop + MP3Party + Cobalt + Piped)
+    mp3_bytes, alt_perf, alt_dur = _race_fetch_audio_bytes(item)
     if mp3_bytes:
         try:
             bio = io.BytesIO(mp3_bytes)
-            bio.name = safe_mp3_filename(performer or "", raw_title)
+            use_perf = performer or alt_perf
+            use_dur = dur_sec or alt_dur
+            bio.name = safe_mp3_filename(use_perf or "", raw_title)
             sent_msg = bot.send_audio(
                 chat_id,
                 bio,
                 title=raw_title,
-                performer=performer,
-                duration=int(dur_sec) if dur_sec else None,
+                performer=use_perf,
+                duration=int(use_dur) if use_dur else None,
                 caption=final_caption,
                 reply_markup=attach_buttons(full_title, url),
                 reply_to_message_id=reply_to_id,
@@ -2654,53 +2771,30 @@ def send_audio_fast(
         except Exception:
             pass
 
-    # 3-BOSQICH: Cobalt API (YouTube/Instagram/TikTok anti-block)
-    if url.startswith("http") and not is_direct:
-        cob_bytes, _ = _download_via_cobalt(url, mode="audio")
-        if cob_bytes:
-            try:
-                bio = io.BytesIO(cob_bytes)
-                bio.name = safe_mp3_filename(performer or "", raw_title)
-                sent_msg = bot.send_audio(
-                    chat_id,
-                    bio,
-                    title=raw_title,
-                    performer=performer,
-                    duration=int(dur_sec) if dur_sec else None,
-                    caption=final_caption,
-                    reply_markup=attach_buttons(full_title, url),
-                    reply_to_message_id=reply_to_id,
-                    parse_mode="HTML",
-                    timeout=60
-                )
-                stop_ev.set()
-                if sent_msg and sent_msg.audio:
-                    save_cached_media(cache_id, sent_msg.audio.file_id, "audio", full_title)
-                try:
-                    bot.delete_message(chat_id, wait_msg.message_id)
-                except Exception:
-                    pass
-                return
-            except Exception:
-                pass
-
-    # 4-BOSQICH: yt-dlp (YouTube -> SoundCloud fallback)
+    # 2-BOSQICH: SoundCloud -> YouTube yt-dlp zaxirasi
     base_path = f"downloads/aud_{chat_id}_{int(time.time()*1000)}_{random.randint(10,99)}"
     aud_file = None
-    active_url = f"ytsearch1:{full_title}" if is_direct else url
+    clean_q = clean_search_title(full_title)
+    candidates = []
+    if item.get("source") == "sc":
+        candidates.append(url)
+    elif clean_q and clean_q != "Audio":
+        candidates.append(f"scsearch1:{clean_q}")
+    if url.startswith("http") and item.get("source") == "yt":
+        candidates.append(url)
 
     try:
-        try:
-            aud_file, title, duration = download_file_turbo(active_url, base_path, mode="audio")
-        except Exception:
-            aud_file, title, duration = None, full_title, 0
-
-        if (not aud_file or not os.path.exists(aud_file)) and full_title and full_title != "Audio":
-            active_url = f"scsearch1:{clean_search_title(full_title)}"
+        title, duration, active_url = full_title, dur_sec, url
+        for idx_c, cand_url in enumerate(candidates):
             try:
-                aud_file, title, duration = download_file_turbo(active_url, base_path + "_sc", mode="audio")
+                aud_file, dl_t, dl_d = download_file_turbo(cand_url, f"{base_path}_{idx_c}", mode="audio")
+                if aud_file and os.path.exists(aud_file):
+                    title = dl_t or full_title
+                    duration = dl_d or dur_sec
+                    active_url = cand_url
+                    break
             except Exception:
-                aud_file = None
+                continue
 
         stop_ev.set()
         final_title = raw_title or title or "Audio"
@@ -2794,8 +2888,7 @@ def send_video_by_url(chat_id: int, url: str, user_id: int = None, reply_to_id: 
             bot.delete_message(chat_id, wait_msg.message_id)
             return
 
-        # Zaxira: Cobalt API orqali video yuklash
-        cob_bytes, cob_name = _download_via_cobalt(url, mode="video")
+        cob_bytes, cob_name = _download_via_cobalt_or_piped(url, mode="video")
         stop_ev.set()
         if cob_bytes:
             bio = io.BytesIO(cob_bytes)
@@ -2893,7 +2986,7 @@ def handle_shazam(message: types.Message):
             else:
                 send_audio_fast(
                     message.chat.id,
-                    {"url": f"ytsearch1:{full_track_name}", "title": full_track_name, "raw_title": title, "performer": subtitle, "dur_sec": 0, "source": "yt"},
+                    {"url": f"scsearch1:{full_track_name}", "title": full_track_name, "raw_title": title, "performer": subtitle, "dur_sec": 0, "source": "sc"},
                     user_id=uid,
                     reply_to_id=message.message_id
                 )
@@ -3059,7 +3152,7 @@ def inline_music_search(inline_query: types.InlineQuery):
         cached = get_cached_media(f"aud:{url}", title)
 
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=""))
+        markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=" "))
         ad_btn = get_ad_button()
         if ad_btn:
             markup.add(ad_btn)
@@ -3122,7 +3215,7 @@ def chosen_inline_audio_loader(chosen: types.ChosenInlineResult):
     final_caption = build_media_caption(prefix_line="", ad_line=cap_ad) or f"📥 @{esc(bot_username)}"
 
     markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=""))
+    markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=" "))
     ad_btn = get_ad_button()
     if ad_btn:
         markup.add(ad_btn)
@@ -3137,24 +3230,21 @@ def chosen_inline_audio_loader(chosen: types.ChosenInlineResult):
         except Exception:
             pass
 
-    mp3_bytes = _try_direct_mp3_bytes(item) if item.get("source") == "direct" else None
-    if not mp3_bytes:
-        alt_hits = _src_hitmotop(clean_search_title(title), 2)
-        if alt_hits:
-            mp3_bytes = _try_direct_mp3_bytes(alt_hits[0])
-
+    mp3_bytes, alt_perf, alt_dur = _race_fetch_audio_bytes(item)
     if mp3_bytes:
         try:
+            use_perf = performer or alt_perf
+            use_dur = dur_sec or alt_dur
             bio = io.BytesIO(mp3_bytes)
-            bio.name = safe_mp3_filename(performer or "", raw_title)
-            sent_msg = bot.send_audio(SUPER_ADMIN_ID, bio, title=raw_title, performer=performer, duration=int(dur_sec) if dur_sec else None, disable_notification=True)
+            bio.name = safe_mp3_filename(use_perf or "", raw_title)
+            sent_msg = bot.send_audio(SUPER_ADMIN_ID, bio, title=raw_title, performer=use_perf, duration=int(use_dur) if use_dur else None, disable_notification=True)
             file_id = sent_msg.audio.file_id
             save_cached_media(f"aud:{url}", file_id, "audio", title)
             try:
                 bot.delete_message(SUPER_ADMIN_ID, sent_msg.message_id)
             except Exception:
                 pass
-            media = types.InputMediaAudio(media=file_id, caption=final_caption, parse_mode="HTML", title=raw_title, performer=performer)
+            media = types.InputMediaAudio(media=file_id, caption=final_caption, parse_mode="HTML", title=raw_title, performer=use_perf)
             bot.edit_message_media(media=media, inline_message_id=inline_msg_id, reply_markup=markup)
             return
         except Exception:
@@ -3240,12 +3330,13 @@ def setup_bot_commands():
         pass
 
 if __name__ == "__main__":
+    get_bot_username()
     init_and_load_supabase()
     threading.Thread(target=start_render_web_server, daemon=True).start()
     threading.Thread(target=background_supabase_sync_worker, daemon=True).start()
     bot.remove_webhook()
     time.sleep(1)
-    print("🚀 Tarona Bot | 0.000s Zero-Latency + Supabase RAM ishga tushdi...")
+    print(f"🚀 @{get_bot_username()} | 0.000s Zero-Latency + Multi-Mirror ishga tushdi...")
     while True:
         try:
             setup_bot_commands()
