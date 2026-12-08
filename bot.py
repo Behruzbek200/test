@@ -178,7 +178,7 @@ def parse_url_buttons_text(raw: str):
 # 2. KO'P TILLI MATNLAR (UZ / RU / EN) & TOP DAVLATLAR
 # ==========================================
 TOP_COUNTRIES = [
-    {"code": "uz", "flag": "🇺🇿", "name_uz": "O'zbekiston TOP", "name_ru": "ТОП Узбекистан", "name_en": "Uzbekistan TOP", "queries": ["uzbek hit 2026", "jaloliddin ahmadaliyev", "hamdam sobirov", "konsta", "ozodbek nazarbekov"]},
+    {"code": "uz", "flag": "🇺🇿", "name_uz": "O'zbekiston TOP", "name_ru": "ТОП Узбекистан", "name_en": "Uzbekistan TOP", "queries": ["uzbek hit 2026", "jaloliddin ahmadaliyev", "hamdam sobirov", "konsta", "muhammadziyo"]},
     {"code": "world", "flag": "🌍", "name_uz": "Jahon TOP", "name_ru": "Мировой ТОП", "name_en": "Global TOP", "queries": ["global top hits 2026", "the weeknd", "billie eilish", "bruno mars", "taylor swift"]},
     {"code": "ru", "flag": "🇷🇺", "name_uz": "Rossiya TOP", "name_ru": "ТОП Россия", "name_en": "Russia TOP", "queries": ["русские хиты 2026", "miyagi", "anna asti", "macan", "jony"]},
     {"code": "tr", "flag": "🇹🇷", "name_uz": "Turkiya TOP", "name_ru": "ТОП Турция", "name_en": "Turkey TOP", "queries": ["turkce hit sarkilar 2026", "semicenk", "tarkan", "mabel matiz", "mustafa ceceli"]},
@@ -196,7 +196,7 @@ LANG_TEXTS = {
             "Instagram, TikTok, Facebook, Pinterest, Snapchat, Likee, Telegram va Threads havolalarini yuboring — tez yuklab beraman.\n"
             "<i>Videodan MP3 ajratish ham bor!</i>\n\n"
             "🎵 <b>Qo'shiq qidirish va yuklash:</b>\n"
-            "Qo'shiq nomi, ijrochi yoki istalgan matn yuboring — 30 tagacha aniq MP3 topib beraman.\n\n"
+            "O'zbekcha, ruscha, inglizcha yoki istalgan tilda qo'shiq nomi yoki ijrochini yuboring — 30 tagacha aniq MP3 topib beraman.\n\n"
             "🎙 <b>Shazam — musiqani aniqlash:</b>\n"
             "Ovoz, audio, video yoki dumaloq video yuboring — musiqani aniqlab, darhol MP3 qilib beraman.\n\n"
             "⚡ <b>Inline rejim:</b> Istalgan chatda <code>@{bot_user} qo'shiq nomi</code> yozib darhol musiqa yuboring!\n"
@@ -623,76 +623,74 @@ def cleanup_old_downloads_worker():
             pass
 
 # ==========================================
-# 4. YOUTUBE'SIZ 100% OCHIQ QIDIRUV & TEZKOR MP3 YUKLASH ENGINE
+# 4. TILGA MOS AQLLI MUSIQA QIDIRUV ENGINE (O'ZBEK / RUS / INGLIZ / TURK / QOZOQ)
 # ==========================================
 DIRECT_MP3_RAM = OrderedDict()
 
-def _src_itunes(query: str, limit: int = 20):
-    try:
-        r = HTTP.get(
-            "https://itunes.apple.com/search",
-            params={"term": query, "media": "music", "entity": "song", "limit": limit},
-            timeout=3.5
-        )
-        if r.status_code != 200:
-            return []
-        results = r.json().get("results") or []
-        out = []
-        for item in results:
-            title = (item.get("trackName") or "").strip()
-            artist = (item.get("artistName") or "").strip()
-            dur_ms = int(item.get("trackTimeMillis") or 0)
-            dur_sec = dur_ms // 1000
-            if not title:
-                continue
-            full = f"{artist} - {title}" if artist else title
-            out.append({
-                "id": f"it_{item.get('trackId')}",
-                "title": full,
-                "raw_title": title,
-                "performer": artist,
-                "url": f"scsearch1:{full}",
-                "duration": format_duration(dur_sec),
-                "dur_sec": dur_sec,
-                "referer": "",
-                "source": "meta"
-            })
-        return out
-    except Exception:
-        return []
+UZ_CYR_MAP = {
+    "sh": "ш", "ch": "ч", "yo": "ё", "yu": "ю", "ya": "я", "ye": "е",
+    "o'": "ў", "o‘": "ў", "g'": "ғ", "g‘": "ғ",
+    "a": "а", "b": "б", "d": "д", "e": "е", "f": "ф", "g": "г", "h": "ҳ",
+    "i": "и", "j": "ж", "k": "к", "l": "л", "m": "м", "n": "н", "o": "о",
+    "p": "п", "q": "қ", "r": "р", "s": "с", "t": "т", "u": "у", "v": "в",
+    "x": "х", "y": "й", "z": "з"
+}
 
-def _src_deezer(query: str, limit: int = 20):
-    try:
-        r = HTTP.get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=3.5)
-        if r.status_code != 200:
-            return []
-        data = r.json().get("data") or []
-        out = []
-        for d in data:
-            title = (d.get("title") or "").strip()
-            artist = ((d.get("artist") or {}).get("name") or "").strip()
-            dur_sec = int(d.get("duration") or 0)
-            if not title:
-                continue
-            full = f"{artist} - {title}" if artist else title
-            out.append({
-                "id": f"dz_{d.get('id')}",
-                "title": full,
-                "raw_title": title,
-                "performer": artist,
-                "url": f"scsearch1:{full}",
-                "duration": format_duration(dur_sec),
-                "dur_sec": dur_sec,
-                "referer": "",
-                "source": "meta"
-            })
-        return out
-    except Exception:
-        return []
+def _latin_to_cyrillic_uz(text: str) -> str:
+    s = text.lower()
+    for k in ("sh", "ch", "yo", "yu", "ya", "ye", "o'", "o‘", "g'", "g‘"):
+        s = s.replace(k, UZ_CYR_MAP[k])
+    out = []
+    for ch in s:
+        out.append(UZ_CYR_MAP.get(ch, ch))
+    return "".join(out)
 
-def _src_hitmotop_host(host: str, query: str, limit: int = 15):
+def _build_query_variants(query: str):
+    """Qaysi tilda yozilganiga qarab mos va imlo variantlarini tuzadi"""
+    q = " ".join(query.strip().split())
+    ql = q.lower()
+    variants = [q]
+
+    has_cyrillic = bool(re.search(r"[а-яёўқғҳ]", ql))
+    # O'zbekcha xarakterli so'zlar yoki qo'shiqchilar
+    is_uz_hint = bool(re.search(r"(o'|g'|sh|ch|jon|bek|xon|oyim|yor|sevgi|asalim|yuragim|muhammad|muhamad|jaloliddin|hamdam|konsta|rayhon|shoxrux|ulug|ozodbek|munisa|zohid|benom|ummin|yulduz)", ql))
+
+    if not has_cyrillic:
+        # O'zbekcha ko'p uchraydigan imlo varianti: muhamadziyo <-> muhammadziyo
+        fixed_double = re.sub(r"\bmuhamad", "muhammad", ql)
+        if fixed_double != ql and fixed_double not in [v.lower() for v in variants]:
+            variants.append(fixed_double)
+        if is_uz_hint:
+            cyr_v = _latin_to_cyrillic_uz(fixed_double)
+            if cyr_v not in [v.lower() for v in variants]:
+                variants.append(cyr_v)
+    return variants[:3]
+
+def _score_relevance(item_title: str, query_variants: list) -> int:
+    tl = normalize_title_key(item_title)
+    if not tl:
+        return 0
+    best = 0
+    for idx, qv in enumerate(query_variants):
+        qk = normalize_title_key(qv)
+        if not qk:
+            continue
+        words = [w for w in qk.split() if len(w) >= 2]
+        if not words:
+            continue
+        matched = sum(1 for w in words if w in tl)
+        score = int((matched / len(words)) * 100)
+        if qk in tl:
+            score += 40
+        if idx == 0:
+            score += 10
+        if score > best:
+            best = score
+    return best
+
+def _src_hitmotop_host(host: str, query: str, limit: int = 20):
     try:
-        r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.0)
+        r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.2)
         if r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -725,47 +723,140 @@ def _src_hitmotop_host(host: str, query: str, limit: int = 15):
     except Exception:
         return []
 
-def _src_jiosaavn(query: str, limit: int = 12):
-    for ep in (
-        f"https://saavn.dev/api/search/songs?query={quote_plus(query)}&limit={limit}",
-        f"https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query={quote_plus(query)}&limit={limit}"
-    ):
-        try:
-            r = HTTP.get(ep, timeout=2.5)
-            if r.status_code != 200:
+def _src_mp3party(query: str, limit: int = 15):
+    try:
+        r = HTTP.get(f"https://mp3party.net/search?q={quote_plus(query)}", timeout=3.2)
+        if r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for el in soup.select(".track-item")[:limit]:
+            mp3 = el.get("data-js-url") or ""
+            if not mp3.startswith("http"):
                 continue
-            rows = ((r.json().get("data") or {}).get("results")) or []
-            out = []
-            for s in rows:
-                sec = int(s.get("duration") or 0)
-                if sec and sec < 40:
-                    continue
-                dl = s.get("downloadUrl") or []
-                if not dl:
-                    continue
-                mp3 = dl[-1].get("url") or dl[-1].get("link")
-                if not mp3:
-                    continue
-                title = html.unescape(s.get("name") or query).strip()
-                artists = s.get("artists", {}).get("primary") or []
-                perf = html.unescape(str(artists[0].get("name") if artists else s.get("primaryArtists", ""))).strip()
-                full = f"{perf} - {title}" if perf else title
-                out.append({
-                    "id": mp3,
-                    "title": full,
-                    "raw_title": title,
-                    "performer": perf,
-                    "url": mp3,
-                    "duration": format_duration(sec),
-                    "dur_sec": sec,
-                    "referer": "",
-                    "source": "direct"
-                })
-            if out:
-                return out
-        except Exception:
-            continue
-    return []
+            artist_el = el.select_one(".track-item__artist")
+            title_el = el.select_one(".track-item__name")
+            artist = artist_el.get_text(strip=True) if artist_el else ""
+            title = title_el.get_text(strip=True) if title_el else ""
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            dur_el = el.select_one(".track-item__time")
+            dur_raw = dur_el.get_text(strip=True) if dur_el else ""
+            dur_sec = parse_dur_to_sec(dur_raw)
+            out.append({
+                "id": mp3,
+                "title": full,
+                "raw_title": title,
+                "performer": artist,
+                "url": mp3,
+                "duration": format_duration(dur_sec) or dur_raw,
+                "dur_sec": dur_sec,
+                "referer": "https://mp3party.net/",
+                "source": "direct"
+            })
+        return out
+    except Exception:
+        return []
+
+def _src_sefon(query: str, limit: int = 15):
+    try:
+        r = HTTP.get(f"https://sefon.pro/search/{quote(query)}/", timeout=3.2)
+        if r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for el in soup.select(".mp3")[:limit]:
+            mp3 = el.get("data-mp3") or ""
+            if not mp3.startswith("http"):
+                continue
+            artist_el = el.select_one(".artist_name")
+            title_el = el.select_one(".song_name")
+            artist = artist_el.get_text(strip=True) if artist_el else ""
+            title = title_el.get_text(strip=True) if title_el else ""
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            dur_el = el.select_one(".duration")
+            dur_raw = dur_el.get_text(strip=True) if dur_el else ""
+            dur_sec = parse_dur_to_sec(dur_raw)
+            out.append({
+                "id": mp3,
+                "title": full,
+                "raw_title": title,
+                "performer": artist,
+                "url": mp3,
+                "duration": format_duration(dur_sec) or dur_raw,
+                "dur_sec": dur_sec,
+                "referer": "https://sefon.pro/",
+                "source": "direct"
+            })
+        return out
+    except Exception:
+        return []
+
+def _src_itunes(query: str, country: str = "UZ", limit: int = 15):
+    try:
+        r = HTTP.get(
+            "https://itunes.apple.com/search",
+            params={"term": query, "media": "music", "entity": "song", "country": country, "limit": limit},
+            timeout=3.5
+        )
+        if r.status_code != 200:
+            return []
+        results = r.json().get("results") or []
+        out = []
+        for item in results:
+            title = (item.get("trackName") or "").strip()
+            artist = (item.get("artistName") or "").strip()
+            dur_ms = int(item.get("trackTimeMillis") or 0)
+            dur_sec = dur_ms // 1000
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            out.append({
+                "id": f"it_{item.get('trackId')}",
+                "title": full,
+                "raw_title": title,
+                "performer": artist,
+                "url": f"scsearch1:{full}",
+                "duration": format_duration(dur_sec),
+                "dur_sec": dur_sec,
+                "referer": "",
+                "source": "meta"
+            })
+        return out
+    except Exception:
+        return []
+
+def _src_deezer(query: str, limit: int = 15):
+    try:
+        r = HTTP.get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=3.5)
+        if r.status_code != 200:
+            return []
+        data = r.json().get("data") or []
+        out = []
+        for d in data:
+            title = (d.get("title") or "").strip()
+            artist = ((d.get("artist") or {}).get("name") or "").strip()
+            dur_sec = int(d.get("duration") or 0)
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            out.append({
+                "id": f"dz_{d.get('id')}",
+                "title": full,
+                "raw_title": title,
+                "performer": artist,
+                "url": f"scsearch1:{full}",
+                "duration": format_duration(dur_sec),
+                "dur_sec": dur_sec,
+                "referer": "",
+                "source": "meta"
+            })
+        return out
+    except Exception:
+        return []
 
 def search_music(query: str):
     clean_q = " ".join(query.strip().split())
@@ -775,29 +866,39 @@ def search_music(query: str):
     if cached_q and (now - cached_q["ts"] < QUERY_CACHE_TTL):
         return cached_q["entries"]
 
-    f_uz = FAST_POOL.submit(_src_hitmotop_host, "https://uz.hitmotop.com", clean_q, 15)
-    f_rus = FAST_POOL.submit(_src_hitmotop_host, "https://rus.hitmotop.com", clean_q, 12)
-    f_eu = FAST_POOL.submit(_src_hitmotop_host, "https://eu.hitmotop.com", clean_q, 12)
-    f_sv = FAST_POOL.submit(_src_jiosaavn, clean_q, 12)
-    f_it = FAST_POOL.submit(_src_itunes, clean_q, 15)
-    f_dz = FAST_POOL.submit(_src_deezer, clean_q, 15)
+    variants = _build_query_variants(clean_q)
+    futs = []
+    for v in variants:
+        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://uz.hitmotop.com", v, 20), 3.2))
+        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://rus.hitmotop.com", v, 15), 3.2))
+        futs.append((FAST_POOL.submit(_src_hitmotop_host, "https://eu.hitmotop.com", v, 15), 3.2))
+        futs.append((FAST_POOL.submit(_src_mp3party, v, 15), 3.2))
+        futs.append((FAST_POOL.submit(_src_sefon, v, 15), 3.2))
 
-    combined = []
+    # Apple Music (UZ regioni bilan) va Deezer zaxira sifatida
+    futs.append((FAST_POOL.submit(_src_itunes, variants[0], "UZ", 15), 3.5))
+    futs.append((FAST_POOL.submit(_src_deezer, variants[0], 15), 3.5))
+
+    raw_pool = []
     seen = set()
 
-    for fut, tout in ((f_uz, 3.0), (f_rus, 3.0), (f_eu, 3.0), (f_sv, 2.8), (f_it, 3.5), (f_dz, 3.5)):
+    for fut, tout in futs:
         try:
             for item in (fut.result(timeout=tout) or []):
-                nk = normalize_title_key(item['title'])
+                nk = normalize_title_key(item["title"])
                 if nk and nk not in seen:
                     seen.add(nk)
-                    combined.append(item)
-                if len(combined) >= 30:
-                    break
+                    rel = _score_relevance(item["title"], variants)
+                    # Direct MP3 bazalarga ustunlik beramiz
+                    src_bonus = 25 if item.get("source") == "direct" else 0
+                    raw_pool.append((rel + src_bonus, item))
         except Exception:
             continue
 
-    final_entries = combined[:30]
+    # Eng mos qo'shiqlarni yuqoriga saralaymiz
+    raw_pool.sort(key=lambda x: x[0], reverse=True)
+    final_entries = [x[1] for x in raw_pool[:30]]
+
     if final_entries:
         _lru_set(QUERY_RESULT_CACHE, q_key, {"ts": now, "entries": final_entries}, 1000)
     return final_entries
@@ -1159,7 +1260,6 @@ def check_subscription_fast(user_obj, force_fresh: bool = False):
             if ttl_entry:
                 ts, cached_not_sub = ttl_entry
                 if not cached_not_sub:
-                    # 0.000s da o'tkazadi; 20 soniyadan oshgan bo'lsa orqa fonda yangilaydi
                     if now - ts > 20.0:
                         MEM["sub_ttl"][uid] = (now, cached_not_sub)
                         FAST_POOL.submit(_refresh_sub_in_bg, user_obj)
@@ -1584,9 +1684,9 @@ def get_admin_reply_keyboard():
 def send_home_menu(chat_id: int, user_id: int, is_private: bool):
     bot_username = get_bot_username()
     text = t(user_id, "start_msg", bot_user=esc(bot_username))
-    markup = types.InlineKeyboardMarkup()
+    markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton(text=t(user_id, "inline_try_btn"), switch_inline_query=""),
+        types.InlineKeyboardButton(text=t(user_id, "inline_try_btn"), switch_inline_query=" "),
         types.InlineKeyboardButton(text=t(user_id, "add_group"), url=f"https://t.me/{bot_username}?startgroup=true")
     )
     ad_btn = get_ad_button()
@@ -1686,7 +1786,7 @@ def get_country_top_songs(country_code: str):
         for q in c_info.get("queries", [])[:4]:
             futs.append(FAST_POOL.submit(_src_hitmotop_host, "https://uz.hitmotop.com", q, 10))
             futs.append(FAST_POOL.submit(_src_hitmotop_host, "https://rus.hitmotop.com", q, 10))
-            futs.append(FAST_POOL.submit(_src_itunes, q, 10))
+            futs.append(FAST_POOL.submit(_src_itunes, q, "UZ" if country_code == "uz" else "US", 10))
 
         for fut in futs:
             try:
@@ -2347,14 +2447,17 @@ def safe_animate_percent(chat_id: int, msg_id: int, label: str, stop_event: thre
             break
 
 def _resolve_direct_hit_for_meta(full_title: str):
-    """iTunes/Deezer natijasi tanlanganda Hitmotop'dan tayyor MP3 havolasini 1 soniyada topadi"""
+    """iTunes/Deezer natijasi tanlanganda Hitmotop/MP3Party/Sefon'dan tayyor MP3 havolasini topadi"""
     for host in ("https://uz.hitmotop.com", "https://rus.hitmotop.com", "https://eu.hitmotop.com"):
         hits = _src_hitmotop_host(host, full_title, limit=3)
         if hits:
             return hits[0]
-    sv = _src_jiosaavn(full_title, limit=2)
-    if sv:
-        return sv[0]
+    mp = _src_mp3party(full_title, limit=2)
+    if mp:
+        return mp[0]
+    sf = _src_sefon(full_title, limit=2)
+    if sf:
+        return sf[0]
     return None
 
 def send_audio_fast(
@@ -2389,7 +2492,6 @@ def send_audio_fast(
             markup.add(ad_btn)
         return markup
 
-    # 1. Keshdan 0.01s da chiqarish
     cached = get_cached_media(cache_id, full_title)
     if cached:
         file_id, _, title = cached
@@ -2419,7 +2521,6 @@ def send_audio_fast(
         daemon=True
     ).start()
 
-    # 2. Agar iTunes/Deezer (meta) bo'lsa avval Hitmotop/JioSaavn direct MP3 ga aylantiramiz
     direct_item = item if src_type == "direct" else _resolve_direct_hit_for_meta(full_title)
 
     if direct_item:
@@ -2452,7 +2553,6 @@ def send_audio_fast(
             except Exception as e_dir:
                 print(f"⚠️ Direct MP3 send xato: {e_dir}")
 
-    # 3. SoundCloud orqali MP3 yuklash (yt-dlp scsearch1)
     base_path = f"downloads/aud_{chat_id}_{int(time.time()*1000)}_{random.randint(10,99)}"
     aud_file = None
     sc_target = url if url.startswith("scsearch") else f"scsearch1:{full_title}"
@@ -2530,7 +2630,6 @@ def send_video_by_url(chat_id: int, url: str, user_id: int = None, reply_to_id: 
     stop_ev = threading.Event()
     threading.Thread(target=safe_animate_percent, args=(chat_id, wait_msg.message_id, label, stop_ev), daemon=True).start()
 
-    # 1. Cobalt orqali tezkor yuklash (Instagram / TikTok / Threads / Facebook / Pinterest)
     c_bytes, c_fname = _download_via_cobalt(url, mode="video")
     if c_bytes:
         try:
@@ -2546,7 +2645,6 @@ def send_video_by_url(chat_id: int, url: str, user_id: int = None, reply_to_id: 
         except Exception:
             pass
 
-    # 2. yt-dlp orqali yuklash
     base_path = f"downloads/vid_{chat_id}_{int(time.time()*1000)}"
     downloaded_file = None
     try:
@@ -2813,7 +2911,7 @@ def inline_music_search(inline_query: types.InlineQuery):
         cached = get_cached_media(f"aud:{url}", title)
 
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=""))
+        markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=" "))
         ad_btn = get_ad_button()
         if ad_btn:
             markup.add(ad_btn)
@@ -2876,7 +2974,7 @@ def chosen_inline_audio_loader(chosen: types.ChosenInlineResult):
     final_caption = build_media_caption(prefix_line="", ad_line=cap_ad) or f"📥 @{esc(bot_username)}"
 
     markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=""))
+    markup.add(types.InlineKeyboardButton(text=f"🔎 @{bot_username}", switch_inline_query=" "))
     ad_btn = get_ad_button()
     if ad_btn:
         markup.add(ad_btn)
