@@ -1,0 +1,5 @@
+pyTelegramBotAPI
+flask
+gunicorn
+httpx[http2]
+beautifulsoup4
