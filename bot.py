@@ -1,6 +1,6 @@
 # ==========================================
-# TARONA BOT - 0.000s ZERO-LATENCY EDITION
-# 100% RAM-First + Background Obuna Tekshiruvi + HTTP/2 Direct MP3
+# TARONA BOT - 0.000s ZERO-LATENCY EDITION (MUKAMMAL)
+# 100% RAM-First (Auto-LRU) + Background Obuna + O'zbekcha Aniq Qidiruv
 # ==========================================
 import os
 import io
@@ -15,7 +15,8 @@ import secrets
 import shutil
 import asyncio
 import threading
-from urllib.parse import quote_plus
+from collections import OrderedDict
+from urllib.parse import quote_plus, quote
 from concurrent.futures import ThreadPoolExecutor, as_completed, FIRST_COMPLETED, wait
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
@@ -83,12 +84,16 @@ def get_bot_username() -> str:
     return BOT_USERNAME_CACHE
 
 # ==========================================
-# 2. 0.000s RAM XOTIRA VA ASINXRON SYNC NAVBATI
+# 2. MINIMAL XOTIRALI 0.000s RAM XOTIRA (AUTO-LRU)
 # ==========================================
+MAX_MEDIA_CACHE = 3000   # Minimal RAM limiti (< 3 MB)
+MAX_TITLE_CACHE = 3000
+MAX_SESSION_CACHE = 1500
+
 MEM_LOCK = threading.RLock()
 MEM = {
     "settings": {"show_bot_tag": "1", "total_requests": "0"},
-    "users": {},
+    "users": {},            # uid -> {chat_type, username, lang, is_banned, is_left, joined_ts, last_active}
     "admins": {SUPER_ADMIN_ID: "Super Admin"},
     "channels": {},
     "join_requests": set(),
@@ -96,9 +101,9 @@ MEM = {
     "sub_logs": [],
     "ads": {},
     "favorites": {},
-    "media_cache": {},      # cache_key -> (file_id, media_type, title)
-    "title_cache": {},      # normalized_title -> (file_id, media_type, title)
-    "sub_ttl": {},          # (user_id, channel_id) -> {"ts": float, "ok": bool, "checking": bool}
+    "media_cache": OrderedDict(),   # cache_key -> (file_id, media_type, title)
+    "title_cache": OrderedDict(),   # normalized_title -> (file_id, media_type, title)
+    "sub_ttl": {},
     "popup_cd": {}
 }
 
@@ -113,14 +118,21 @@ SYNC_QUEUE = {
     "fav_del": []
 }
 
-SEARCH_CACHE = {}
-QUERY_RESULT_CACHE = {}
-INLINE_RESULTS_CACHE = {}
+SEARCH_CACHE = OrderedDict()
+QUERY_RESULT_CACHE = OrderedDict()
+INLINE_RESULTS_CACHE = OrderedDict()
 TOP_COUNTRY_CACHE = {}
 ADMIN_STATE = {}
 BROADCAST_STOP = False
 TOP_CACHE_TTL = 1200.0
 QUERY_CACHE_TTL = 1800.0
+
+def _lru_set(od: OrderedDict, key, val, limit: int):
+    if key in od:
+        od.move_to_end(key)
+    od[key] = val
+    while len(od) > limit:
+        od.popitem(last=False)
 
 TOP_COUNTRIES = [
     {
@@ -176,7 +188,7 @@ LANG_TEXTS = {
             "🎶 <b>Qo'shiq qidirish va yuklash:</b>\n"
             "Qo'shiq nomi, ijrochi yoki <b>istalgan matni/so'zlari</b> bo'yicha topib, yuqori sifatda yuklab oling.\n\n"
             "🎙 <b>Shazam — musiqani aniqlash:</b>\n"
-            "<b>Ovoz, audio</b> yoki <b>video</b> yuboring — musiqani aniqlab, yuklab olish tugmasini beraman.\n\n"
+            "<b>Ovoz, audio</b> yoki <b>dumaloq video</b> yuboring — musiqani aniqlab, darhol MP3 qilib beraman.\n\n"
             "⚡ <b>Inline rejim:</b> Istalgan chatda <code>@{bot_user} qo'shiq nomi</code> yozib darhol musiqa yuboring!\n"
             "🔥 <b>/top — 5 davlat TOP qo'shiqlari</b> (🇺🇿 🇷🇺 🇰🇿 🇹🇷 🇹🇯)\n"
             "❤️ <b>/fav — Sevimli musiqalar</b> | 🌐 <b>/lang — Til</b>\n\n"
@@ -186,10 +198,9 @@ LANG_TEXTS = {
         "inline_try_btn": "🔎 Istalgan chatda qidirish",
         "share_inline_btn": "📤 Do'stga yuborish",
         "loading": "⏳ Yuklanmoqda...",
-        "top_loading": "🔥 <b>Eng mashhur qo'shiqlar yuklanmoqda...</b>",
+        "shazam_wait": "🎙 <b>Musiqa aniqlanmoqda (Shazam)...</b>",
         "dl_audio_err": "❌ <b>Musiqani yuklab bo'lmadi.</b>",
         "dl_video_err": "❌ <b>Videoni yuklab bo'lmadi.</b>",
-        "dl_video_btn": "🎬 Videosini yuklab olish",
         "dl_mp3_btn": "🎵 Musiqasini yuklab olish",
         "fav_add": "❤️ Sevimlilar",
         "fav_added": "❤️ Sevimlilarga qo'shildi!",
@@ -197,7 +208,7 @@ LANG_TEXTS = {
         "fav_empty": "💔 <b>Sevimli musiqalar ro'yxati hozircha bo'sh.</b>",
         "fav_title": "❤️ Sevimli musiqalar",
         "top_header": "🔥 Mashhur qo'shiqlar — {flag} {country}",
-        "shazam_found": "🎵 <b>Qo'shiq topildi!</b>\n\n🎤 <b>Ijrochi:</b> {artist}\n🎼 <b>Nomi:</b> {title}",
+        "shazam_found": "🎵 <b>Qo'shiq topildi!</b>\n\n🎤 <b>Ijrochi:</b> {artist}\n🎼 <b>Nomi:</b> {title}\n⏳ <i>MP3 yuklanmoqda...</i>",
         "shazam_dl_btn": "🎵 Qo'shiqni yuklab olish",
         "shazam_prompt": "🎙 <b>Shazam orqali musiqa aniqlash uchun menga ovozli xabar, audio yoki video yuboring!</b>",
         "shazam_not_found": "❌ <b>Musiqani aniqlab bo'lmadi.</b>",
@@ -219,7 +230,7 @@ LANG_TEXTS = {
             "📥 <b>Скачивание медиа:</b>\n"
             "<b>Instagram, YouTube, TikTok, Facebook, Pinterest, Snapchat, Likee, Telegram</b> и <b>Threads</b> — быстрая загрузка и <b>MP3</b> из видео.\n\n"
             "🎶 <b>Поиск музыки:</b> По названию или <b>любому тексту/строчке из песни</b>.\n"
-            "🎙 <b>Shazam:</b> Отправьте <b>голос, аудио</b> или <b>видео</b> для распознавания.\n"
+            "🎙 <b>Shazam:</b> Отправьте <b>голос, аудио</b> или <b>кружок</b> для мгновенного распознавания и MP3.\n"
             "⚡ <b>Inline режим:</b> Введите <code>@{bot_user} название песни</code> в любом чате!\n"
             "🔥 <b>/top — ТОП 5 стран</b> (🇺🇿 🇷🇺 🇰🇿 🇹🇷 🇹🇯) | ❤️ <b>/fav</b> | 🌐 <b>/lang</b>\n\n"
             "🚀 <b>Отправьте ссылку, текст песни или голос!</b>"
@@ -228,10 +239,9 @@ LANG_TEXTS = {
         "inline_try_btn": "🔎 Поиск в любом чате",
         "share_inline_btn": "📤 Отправить другу",
         "loading": "⏳ Загрузка...",
-        "top_loading": "🔥 <b>Загрузка популярных песен...</b>",
+        "shazam_wait": "🎙 <b>Распознаю трек (Shazam)...</b>",
         "dl_audio_err": "❌ <b>Не удалось скачать музыку.</b>",
         "dl_video_err": "❌ <b>Не удалось скачать видео.</b>",
-        "dl_video_btn": "🎬 Скачать видео",
         "dl_mp3_btn": "🎵 Скачать музыку",
         "fav_add": "❤️ В избранное",
         "fav_added": "❤️ Добавлено в избранное!",
@@ -239,7 +249,7 @@ LANG_TEXTS = {
         "fav_empty": "💔 <b>Список избранного пока пуст.</b>",
         "fav_title": "❤️ Избранная музыка",
         "top_header": "🔥 Популярные песни — {flag} {country}",
-        "shazam_found": "🎵 <b>Трек найден!</b>\n\n🎤 <b>Исполнитель:</b> {artist}\n🎼 <b>Название:</b> {title}",
+        "shazam_found": "🎵 <b>Трек найден!</b>\n\n🎤 <b>Исполнитель:</b> {artist}\n🎼 <b>Название:</b> {title}\n⏳ <i>Загружаю MP3...</i>",
         "shazam_dl_btn": "🎵 Скачать трек",
         "shazam_prompt": "🎙 <b>Отправьте голосовое сообщение, аудио или видео, чтобы распознать музыку через Shazam!</b>",
         "shazam_not_found": "❌ <b>Не удалось определить музыку.</b>",
@@ -260,7 +270,7 @@ LANG_TEXTS = {
             "🔥 <b>Welcome to @{bot_user}!</b>\n\n"
             "📥 <b>Media downloader:</b> <b>Instagram, YouTube, TikTok, Facebook, Pinterest, Snapchat, Likee, Telegram</b> & <b>Threads</b> + <b>MP3</b> extraction.\n"
             "🎶 <b>Music search:</b> By title or <b>any song lyrics/text</b>.\n"
-            "🎙 <b>Shazam:</b> Send <b>voice, audio</b>, or <b>video</b> to identify any song.\n"
+            "🎙 <b>Shazam:</b> Send <b>voice, audio</b>, or <b>video note</b> to identify and get MP3 instantly.\n"
             "⚡ <b>Inline Mode:</b> Type <code>@{bot_user} song name</code> in any chat!\n"
             "🔥 <b>/top — Trending in 5 countries</b> (🇺🇿 🇷🇺 🇰🇿 🇹🇷 🇹🇯) | ❤️ <b>/fav</b> | 🌐 <b>/lang</b>\n\n"
             "🚀 <b>Send a link, song text, or voice message!</b>"
@@ -269,10 +279,9 @@ LANG_TEXTS = {
         "inline_try_btn": "🔎 Search in any chat",
         "share_inline_btn": "📤 Share with friend",
         "loading": "⏳ Downloading...",
-        "top_loading": "🔥 <b>Loading trending songs...</b>",
+        "shazam_wait": "🎙 <b>Identifying track (Shazam)...</b>",
         "dl_audio_err": "❌ <b>Failed to download music.</b>",
         "dl_video_err": "❌ <b>Failed to download video.</b>",
-        "dl_video_btn": "🎬 Download video",
         "dl_mp3_btn": "🎵 Download audio",
         "fav_add": "❤️ Favorites",
         "fav_added": "❤️ Added to favorites!",
@@ -280,7 +289,7 @@ LANG_TEXTS = {
         "fav_empty": "💔 <b>Your favorites list is empty.</b>",
         "fav_title": "❤️ Favorite Songs",
         "top_header": "🔥 Trending Songs — {flag} {country}",
-        "shazam_found": "🎵 <b>Song found!</b>\n\n🎤 <b>Artist:</b> {artist}\n🎼 <b>Title:</b> {title}",
+        "shazam_found": "🎵 <b>Song found!</b>\n\n🎤 <b>Artist:</b> {artist}\n🎼 <b>Title:</b> {title}\n⏳ <i>Downloading MP3...</i>",
         "shazam_dl_btn": "🎵 Download song",
         "shazam_prompt": "🎙 <b>Send a voice message, audio, or video to recognize the song with Shazam!</b>",
         "shazam_not_found": "❌ <b>Could not recognize the song.</b>",
@@ -390,6 +399,7 @@ def init_and_load_supabase():
             CREATE TABLE IF NOT EXISTS users (
                 user_id BIGINT PRIMARY KEY,
                 chat_type TEXT DEFAULT 'private',
+                username TEXT DEFAULT '',
                 lang TEXT DEFAULT '',
                 is_banned INTEGER DEFAULT 0,
                 is_left INTEGER DEFAULT 0,
@@ -397,6 +407,7 @@ def init_and_load_supabase():
                 last_active DOUBLE PRECISION DEFAULT 0
             );
 
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT DEFAULT '';
             ALTER TABLE users ADD COLUMN IF NOT EXISTS is_left INTEGER DEFAULT 0;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_ts DOUBLE PRECISION DEFAULT 0;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active DOUBLE PRECISION DEFAULT 0;
@@ -478,10 +489,11 @@ def init_and_load_supabase():
             for k, v in cur.fetchall():
                 MEM["settings"][k] = v
 
-            cur.execute("SELECT user_id, chat_type, lang, is_banned, is_left, joined_ts, last_active FROM users")
-            for uid, ctype, lang, banned, left, jts, lactive in cur.fetchall():
+            cur.execute("SELECT user_id, chat_type, username, lang, is_banned, is_left, joined_ts, last_active FROM users")
+            for uid, ctype, uname, lang, banned, left, jts, lactive in cur.fetchall():
                 MEM["users"][uid] = {
                     "chat_type": ctype or "private",
+                    "username": (uname or "").lower(),
                     "lang": lang or "",
                     "is_banned": int(banned or 0),
                     "is_left": int(left or 0),
@@ -530,13 +542,13 @@ def init_and_load_supabase():
             for uid, title, url in cur.fetchall():
                 MEM["favorites"].setdefault(uid, []).insert(0, {"title": title, "raw_title": title, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "yt"})
 
-            cur.execute("SELECT cache_key, file_id, media_type, title FROM media_cache")
+            cur.execute("SELECT cache_key, file_id, media_type, title FROM media_cache LIMIT %s", (MAX_MEDIA_CACHE,))
             for ck, fid, mt, ttl in cur.fetchall():
-                MEM["media_cache"][ck] = (fid, mt, ttl)
+                _lru_set(MEM["media_cache"], ck, (fid, mt, ttl), MAX_MEDIA_CACHE)
                 if mt == "audio" and ttl:
                     tk = normalize_title_key(ttl)
                     if tk:
-                        MEM["title_cache"][tk] = (fid, mt, ttl)
+                        _lru_set(MEM["title_cache"], tk, (fid, mt, ttl), MAX_TITLE_CACHE)
 
         cur.close()
     finally:
@@ -598,10 +610,11 @@ def flush_sync_queue_to_supabase():
             execute_values(
                 cur,
                 """
-                INSERT INTO users (user_id, chat_type, lang, is_banned, is_left, joined_ts, last_active)
+                INSERT INTO users (user_id, chat_type, username, lang, is_banned, is_left, joined_ts, last_active)
                 VALUES %s
                 ON CONFLICT (user_id) DO UPDATE SET
                     chat_type = EXCLUDED.chat_type,
+                    username = CASE WHEN EXCLUDED.username != '' THEN EXCLUDED.username ELSE users.username END,
                     lang = CASE WHEN EXCLUDED.lang != '' THEN EXCLUDED.lang ELSE users.lang END,
                     is_banned = EXCLUDED.is_banned,
                     is_left = EXCLUDED.is_left,
@@ -670,10 +683,10 @@ def background_supabase_sync_worker():
         flush_sync_queue_to_supabase()
 
 # ==========================================
-# 4. 0.2s ULTRA-FAST QIDIRUV (HITMOTOP + JIOSAAVN + YT FALLBACK)
+# 4. 0.2s ANIQ O'ZBEKCHA/GLOBAL QIDIRUV (HITMOTOP + YOUTUBE)
 # ==========================================
-def _src_hitmotop(query: str, limit: int = 20):
-    for host in ("https://rus.hitmotop.com", "https://uz.hitmotop.com"):
+def _src_hitmotop(query: str, limit: int = 12):
+    for host in ("https://uz.hitmotop.com", "https://rus.hitmotop.com"):
         try:
             r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=1.6)
             if r.status_code != 200:
@@ -704,48 +717,6 @@ def _src_hitmotop(query: str, limit: int = 20):
                     "duration": format_duration(dur_sec) or dur_raw,
                     "dur_sec": dur_sec,
                     "referer": f"{host}/",
-                    "source": "direct"
-                })
-            if out:
-                return out
-        except Exception:
-            continue
-    return []
-
-def _src_jiosaavn(query: str, limit: int = 12):
-    for ep in (
-        f"https://saavn.dev/api/search/songs?query={quote_plus(query)}&limit={limit}",
-        f"https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query={quote_plus(query)}&limit={limit}"
-    ):
-        try:
-            r = HTTP.get(ep, timeout=1.5)
-            if r.status_code != 200:
-                continue
-            rows = ((r.json().get("data") or {}).get("results")) or []
-            out = []
-            for s in rows:
-                sec = int(s.get("duration") or 0)
-                if sec and sec < 45:
-                    continue
-                dl = s.get("downloadUrl") or []
-                if not dl:
-                    continue
-                mp3 = dl[-1].get("url") or dl[-1].get("link")
-                if not mp3:
-                    continue
-                title = html.unescape(s.get("name") or query).strip()
-                artists = s.get("artists", {}).get("primary") or []
-                perf = html.unescape(str(artists[0].get("name") if artists else s.get("primaryArtists", ""))).strip()
-                full = f"{perf} - {title}" if perf else title
-                out.append({
-                    "id": mp3,
-                    "title": full,
-                    "raw_title": title,
-                    "performer": perf,
-                    "url": mp3,
-                    "duration": format_duration(sec),
-                    "dur_sec": sec,
-                    "referer": "",
                     "source": "direct"
                 })
             if out:
@@ -835,6 +806,8 @@ def _yt_flat_search(search_expr: str, filter_mixes: bool = False):
 
             raw_title = e.get('title', "Noma'lum")
             dur = e.get('duration')
+            if dur and int(dur) > 720:
+                continue
 
             if filter_mixes:
                 low_t = raw_title.lower()
@@ -864,57 +837,36 @@ def search_music(query: str):
     if cached_q and (now - cached_q["ts"] < QUERY_CACHE_TTL):
         return cached_q["entries"]
 
-    f1 = FAST_POOL.submit(_src_hitmotop, clean_q, 20)
-    f2 = FAST_POOL.submit(_src_jiosaavn, clean_q, 15)
-    pending = {f1, f2}
+    f_hitmo = FAST_POOL.submit(_src_hitmotop, clean_q, 12)
+    f_yt = YT_EXECUTOR.submit(_yt_flat_search, f"ytsearch10:{clean_q} audio", False)
+
     combined = []
     seen = set()
 
-    while pending:
-        done, pending = wait(pending, timeout=1.7, return_when=FIRST_COMPLETED)
-        if not done:
-            break
-        for fut in done:
-            try:
-                for item in (fut.result() or []):
-                    nk = normalize_title_key(item['title'])
-                    if nk and nk not in seen:
-                        seen.add(nk)
-                        combined.append(item)
-            except Exception:
-                pass
-        if len(combined) >= 6:
-            break
+    # Avval Hitmotop tez qaytsa olamiz, lekin kamida 10 ta natija bo'lishi uchun YouTube ni ham qo'shamiz
+    try:
+        for item in (f_hitmo.result(timeout=1.8) or []):
+            nk = normalize_title_key(item['title'])
+            if nk and nk not in seen:
+                seen.add(nk)
+                combined.append(item)
+    except Exception:
+        pass
 
-    if len(combined) < 10:
-        words = [w for w in clean_q.split() if len(w) >= 3]
-        if words:
-            extra = _src_hitmotop(words[0], 15) or _src_jiosaavn(words[0], 15)
-            for item in extra:
-                nk = normalize_title_key(item['title'])
-                if nk and nk not in seen:
-                    seen.add(nk)
-                    combined.append(item)
-                if len(combined) >= 10:
-                    break
-
-    if not combined:
-        queries_to_run = [f"ytsearch12:{clean_q}"]
-        if len(clean_q.split()) >= 3:
-            queries_to_run.append(f"ytsearch8:{clean_q} lyrics song")
-        for expr in queries_to_run:
-            try:
-                for item in _yt_flat_search(expr, filter_mixes=False):
-                    nk = normalize_title_key(item['title'])
-                    if nk and nk not in seen:
-                        seen.add(nk)
-                        combined.append(item)
-            except Exception:
-                continue
+    try:
+        for item in (f_yt.result(timeout=4.5) or []):
+            nk = normalize_title_key(item['title'])
+            if nk and nk not in seen:
+                seen.add(nk)
+                combined.append(item)
+            if len(combined) >= 20:
+                break
+    except Exception:
+        pass
 
     final_entries = combined[:20]
     if final_entries:
-        QUERY_RESULT_CACHE[q_key] = {"ts": now, "entries": final_entries}
+        _lru_set(QUERY_RESULT_CACHE, q_key, {"ts": now, "entries": final_entries}, 500)
     return final_entries
 
 def _prefetch_single_item(item: dict):
@@ -948,7 +900,7 @@ def _prefetch_single_item(item: dict):
         pass
 
 def prefetch_top_results(entries: list):
-    for it in entries[:3]:
+    for it in entries[:2]:
         if it.get("source") == "direct":
             FAST_POOL.submit(_prefetch_single_item, it)
 
@@ -1006,7 +958,7 @@ def mark_user_left_status(chat_id: int, is_left_val: int):
             if is_left_val == 0:
                 u["last_active"] = now
             SYNC_QUEUE["users"][chat_id] = (
-                chat_id, u["chat_type"], u["lang"], u["is_banned"], u["is_left"], u["joined_ts"], u["last_active"]
+                chat_id, u["chat_type"], u.get("username", ""), u["lang"], u["is_banned"], u["is_left"], u["joined_ts"], u["last_active"]
             )
 
 @bot.my_chat_member_handler()
@@ -1016,7 +968,7 @@ def handle_my_chat_member(update: types.ChatMemberUpdated):
     if new_status in ["kicked", "left"]:
         mark_user_left_status(chat_id, 1)
     elif new_status in ["member", "administrator"]:
-        register_chat(chat_id, update.chat.type)
+        register_chat(chat_id, update.chat.type, getattr(update.chat, "username", ""))
         mark_user_left_status(chat_id, 0)
 
 def get_user_lang(user_id: int):
@@ -1026,20 +978,23 @@ def get_user_lang(user_id: int):
             return u["lang"]
         return None
 
-def set_user_lang(user_id: int, lang_code: str):
+def set_user_lang(user_id: int, lang_code: str, username: str = ""):
     if lang_code not in LANG_TEXTS:
         return
     now = time.time()
+    uname = (username or "").lstrip("@").lower()
     with MEM_LOCK:
         u = MEM["users"].get(user_id)
         if not u:
-            u = {"chat_type": "private", "lang": lang_code, "is_banned": 0, "is_left": 0, "joined_ts": now, "last_active": now}
+            u = {"chat_type": "private", "username": uname, "lang": lang_code, "is_banned": 0, "is_left": 0, "joined_ts": now, "last_active": now}
             MEM["users"][user_id] = u
         else:
             u["lang"] = lang_code
+            if uname:
+                u["username"] = uname
             u["is_left"] = 0
             u["last_active"] = now
-        SYNC_QUEUE["users"][user_id] = (user_id, u["chat_type"], u["lang"], u["is_banned"], u["is_left"], u["joined_ts"], u["last_active"])
+        SYNC_QUEUE["users"][user_id] = (user_id, u["chat_type"], u.get("username", ""), u["lang"], u["is_banned"], u["is_left"], u["joined_ts"], u["last_active"])
 
 def t(user_id: int, key: str, **kwargs) -> str:
     lang = get_user_lang(user_id) or "uz"
@@ -1131,22 +1086,26 @@ def remove_admin_db(user_id: int):
         MEM["admins"].pop(user_id, None)
     exec_immediate_pg("DELETE FROM admins WHERE user_id = %s", (user_id,))
 
-def register_chat(chat_id: int, chat_type: str = "private"):
+def register_chat(chat_id: int, chat_type: str = "private", username: str = ""):
     now = time.time()
+    uname = (username or "").lstrip("@").lower()
     with MEM_LOCK:
         u = MEM["users"].get(chat_id)
         if not u:
             MEM["users"][chat_id] = {
-                "chat_type": chat_type, "lang": "", "is_banned": 0, "is_left": 0,
+                "chat_type": chat_type, "username": uname, "lang": "", "is_banned": 0, "is_left": 0,
                 "joined_ts": now, "last_active": now
             }
-            SYNC_QUEUE["users"][chat_id] = (chat_id, chat_type, "", 0, 0, now, now)
+            SYNC_QUEUE["users"][chat_id] = (chat_id, chat_type, uname, "", 0, 0, now, now)
         else:
-            if u["is_left"] == 1 or (now - u["last_active"] > 120):
+            changed_uname = bool(uname and u.get("username") != uname)
+            if changed_uname:
+                u["username"] = uname
+            if changed_uname or u["is_left"] == 1 or (now - u["last_active"] > 120):
                 u["is_left"] = 0
                 u["last_active"] = now
                 SYNC_QUEUE["users"][chat_id] = (
-                    chat_id, u["chat_type"], u["lang"], u["is_banned"], 0, u["joined_ts"], now
+                    chat_id, u["chat_type"], u.get("username", ""), u["lang"], u["is_banned"], 0, u["joined_ts"], now
                 )
 
 def is_user_banned(user_id: int) -> bool:
@@ -1160,21 +1119,23 @@ def get_cached_media(cache_key: str, title: str = ""):
     with MEM_LOCK:
         hit = MEM["media_cache"].get(cache_key)
         if hit:
+            MEM["media_cache"].move_to_end(cache_key)
             return hit
         if title:
             tk = normalize_title_key(title)
             if tk and tk in MEM["title_cache"]:
+                MEM["title_cache"].move_to_end(tk)
                 return MEM["title_cache"][tk]
     return None
 
 def save_cached_media(cache_key: str, file_id: str, media_type: str, title: str):
     with MEM_LOCK:
-        MEM["media_cache"][cache_key] = (file_id, media_type, title)
+        _lru_set(MEM["media_cache"], cache_key, (file_id, media_type, title), MAX_MEDIA_CACHE)
         SYNC_QUEUE["media_cache"][cache_key] = (cache_key, file_id, media_type, title)
         if media_type == "audio" and title:
             tk = normalize_title_key(title)
             if tk:
-                MEM["title_cache"][tk] = (file_id, media_type, title)
+                _lru_set(MEM["title_cache"], tk, (file_id, media_type, title), MAX_TITLE_CACHE)
 
 def get_detailed_stats():
     now = time.time()
@@ -1326,7 +1287,6 @@ def handle_join_request(message: types.ChatJoinRequest):
 
 @bot.chat_member_handler()
 def handle_chat_member_leave(update: types.ChatMemberUpdated):
-    # Agar foydalanuvchi kanaldan chiqib ketsa Telegram darhol botga xabar beradi -> 0.000s da RAM yangilanadi!
     cid = str(update.chat.id)
     uid = update.new_chat_member.user.id
     status = update.new_chat_member.status
@@ -1363,11 +1323,6 @@ def _bg_revalidate_sub(user, cid: str):
                 entry["checking"] = False
 
 def check_subscription_fast(user, force_fresh: bool = False):
-    """
-    0.000s Obuna Tekshiruvi:
-    - Keshda 'ok=True' bo'lsa -> KUTTIRMASDAN 0.000s da ruxsat beradi va orqa fonda (background) qayta tekshiradi!
-    - Yangi user yoki 'Tasdiqlash' tugmasi bosilganda -> parallel API orqali darhol tekshiradi.
-    """
     uid = user.id
     if is_admin(uid):
         return []
@@ -1385,7 +1340,6 @@ def check_subscription_fast(user, force_fresh: bool = False):
             safe_url = normalize_tg_url(ch["channel_url"])
             cache_key = (uid, cid)
 
-            # Zayavkali kanalga so'rov yuborgan bo'lsa 0.000s da o'tadi
             if ch["channel_type"] == "request" and cache_key in MEM["join_requests"]:
                 MEM["sub_ttl"][cache_key] = {"ts": now, "ok": True, "checking": False}
                 continue
@@ -1393,7 +1347,6 @@ def check_subscription_fast(user, force_fresh: bool = False):
             cached_sub = MEM["sub_ttl"].get(cache_key)
             if not force_fresh and cached_sub:
                 if cached_sub["ok"]:
-                    # 0.000s da o'tkazamiz! Agar 25 soniyadan oshgan bo'lsa orqa fonda yangilaymiz
                     if (now - cached_sub["ts"] > 25.0) and not cached_sub.get("checking"):
                         cached_sub["checking"] = True
                         SUB_CHECK_POOL.submit(_bg_revalidate_sub, user, cid)
@@ -1440,7 +1393,7 @@ def sub_keyboard(user_id: int, channels):
 
 def gate_user(message: types.Message) -> bool:
     uid = message.from_user.id
-    register_chat(message.chat.id, message.chat.type)
+    register_chat(message.chat.id, message.chat.type, getattr(message.from_user, "username", ""))
     inc_total_requests()
     if is_user_banned(uid):
         return False
@@ -1778,7 +1731,7 @@ def send_home_menu(chat_id: int, user_id: int, is_private: bool):
 
 @bot.message_handler(commands=["lang"])
 def lang_cmd(message: types.Message):
-    register_chat(message.chat.id, message.chat.type)
+    register_chat(message.chat.id, message.chat.type, getattr(message.from_user, "username", ""))
     if is_user_banned(message.from_user.id):
         return
     bot.send_message(message.chat.id, t(message.from_user.id, "choose_lang"), reply_markup=lang_keyboard(), parse_mode="HTML")
@@ -1787,7 +1740,7 @@ def lang_cmd(message: types.Message):
 def set_lang_cb(call: types.CallbackQuery):
     lang_code = call.data.split(":", 1)[1]
     uid = call.from_user.id
-    set_user_lang(uid, lang_code)
+    set_user_lang(uid, lang_code, getattr(call.from_user, "username", ""))
     setup_user_commands(uid, lang_code)
     bot.answer_callback_query(call.id, "✅")
     try:
@@ -1804,7 +1757,7 @@ def set_lang_cb(call: types.CallbackQuery):
 @bot.message_handler(commands=["start"])
 def start_cmd(message: types.Message):
     uid = message.from_user.id
-    register_chat(message.chat.id, message.chat.type)
+    register_chat(message.chat.id, message.chat.type, getattr(message.from_user, "username", ""))
     if is_user_banned(uid):
         return
 
@@ -1863,7 +1816,7 @@ def get_country_top_songs(country_code: str):
         seen = set()
 
         for q in c_info.get("fast_queries", []):
-            items = _src_hitmotop(q, 12) or _src_jiosaavn(q, 12)
+            items = _src_hitmotop(q, 12)
             for it in items:
                 nk = normalize_title_key(it["title"])
                 if nk and nk not in seen:
@@ -1903,12 +1856,12 @@ def open_top_for_country(chat_id: int, user_id: int, country_code: str = "uz", e
         return
 
     header_title = t(user_id, "top_header", flag=c_info["flag"], country=c_name)
-    SEARCH_CACHE[f"srch_{user_id}"] = {
+    _lru_set(SEARCH_CACHE, f"srch_{user_id}", {
         "query": header_title,
         "entries": entries,
         "mode": "top",
         "country": country_code
-    }
+    }, MAX_SESSION_CACHE)
     text, markup = build_search_page(user_id, page=0)
     if edit_msg_id:
         try:
@@ -1947,7 +1900,7 @@ def fav_cmd(message: types.Message):
     if not favs:
         bot.send_message(message.chat.id, t(uid, "fav_empty"), parse_mode="HTML")
         return
-    SEARCH_CACHE[f"srch_{uid}"] = {'query': t(uid, "fav_title"), 'entries': favs, 'mode': 'fav'}
+    _lru_set(SEARCH_CACHE, f"srch_{uid}", {'query': t(uid, "fav_title"), 'entries': favs, 'mode': 'fav'}, MAX_SESSION_CACHE)
     text, markup = build_search_page(uid, page=0)
     bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
 
@@ -1970,7 +1923,7 @@ def fav_toggle_cb(call: types.CallbackQuery):
 @bot.callback_query_handler(func=lambda call: call.data == "check_sub")
 def check_sub_cb(call: types.CallbackQuery):
     uid = call.from_user.id
-    register_chat(call.message.chat.id, call.message.chat.type)
+    register_chat(call.message.chat.id, call.message.chat.type, getattr(call.from_user, "username", ""))
     not_sub = check_subscription_fast(call.from_user, force_fresh=True)
     if not_sub:
         try:
@@ -1986,7 +1939,7 @@ def check_sub_cb(call: types.CallbackQuery):
         bot.send_message(call.message.chat.id, t(uid, "sub_ok"), parse_mode="HTML")
 
 # ==========================================
-# 10. ADMIN PANEL
+# 10. ADMIN PANEL (@USERNAME BILAN ADMIN QO'SHISH)
 # ==========================================
 def admin_main_keyboard():
     tag_status = "✅ Yoqilgan" if is_show_bot_tag() else "❌ O'chirilgan"
@@ -2014,7 +1967,7 @@ def get_admin_dashboard_text():
         f"👥 Guruhlar: <b>{st['total_grp']}</b> (🟢 Faol: <b>{st['alive_grp']}</b> | 🔴 Chiqqan: <b>{st['left_grp']}</b>)\n"
         f"📈 Qo'shilgan: Bugun <b>+{st['joined_24h']}</b> | 7 kun <b>+{st['joined_7d']}</b> | 30 kun <b>+{st['joined_30d']}</b>\n"
         f"⚡ Faollik: Bugun <b>{st['active_24h']}</b> | 7 kun <b>{st['active_7d']}</b> | 30 kun <b>{st['active_30d']}</b>\n"
-        f"🚀 Jami so'rovlar: <b>{st['total_reqs']}</b> | 💾 Kesh: <b>{st['cached']}</b> | 👁 Reklama: <b>{st['ad_views']}</b>\n"
+        f"🚀 Jami so'rovlar: <b>{st['total_reqs']}</b> | 💾 Kesh: <b>{st['cached']}/{MAX_MEDIA_CACHE}</b> | 👁 Reklama: <b>{st['ad_views']}</b>\n"
         f"🏷 Media tagidagi bot nomi: <b>{tag_txt}</b>"
     )
 
@@ -2067,7 +2020,7 @@ def admin_callbacks(call: types.CallbackQuery):
             f"<b>5. Tizim ko'rsatkichlari:</b>\n"
             f"• 🚀 Jami yuklash/qidiruv so'rovlari: <b>{st['total_reqs']}</b>\n"
             f"• 📌 Majburiy obuna loglari: <b>{st['total_subs']}</b>\n"
-            f"• 👁 Reklama ko'rishlar: <b>{st['ad_views']}</b> | ⚡ Kesh: <b>{st['cached']}</b>\n"
+            f"• 👁 Reklama ko'rishlar: <b>{st['ad_views']}</b> | ⚡ Kesh: <b>{st['cached']}/{MAX_MEDIA_CACHE}</b>\n"
             f"🕒 Vaqt: <code>{time.strftime('%Y-%m-%d %H:%M:%S')}</code>"
         )
         markup = types.InlineKeyboardMarkup()
@@ -2155,10 +2108,10 @@ def admin_callbacks(call: types.CallbackQuery):
         adm_text = "\n".join([f"• <code>{a[0]}</code> — <b>{esc(a[1])}</b>" for a in admins])
         markup = types.InlineKeyboardMarkup(row_width=1)
         if uid == SUPER_ADMIN_ID:
-            markup.add(types.InlineKeyboardButton(text="➕ Yangi admin qo'shish", callback_data="adm:add_admin"))
+            markup.add(types.InlineKeyboardButton(text="➕ Yangi admin qo'shish (@username / ID)", callback_data="adm:add_admin"))
             for a in admins:
                 if a[0] != SUPER_ADMIN_ID:
-                    markup.add(types.InlineKeyboardButton(text=f"🗑 O'chirish: {a[0]}", callback_data=f"adm_del_adm:{a[0]}"))
+                    markup.add(types.InlineKeyboardButton(text=f"🗑 O'chirish: {a[1]} ({a[0]})", callback_data=f"adm_del_adm:{a[0]}"))
         markup.add(types.InlineKeyboardButton(text="🔙 Orqaga", callback_data="adm:back"))
         bot.edit_message_text(f"👮‍♂️ <b>Adminlar:</b>\n\n{adm_text}", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="HTML")
 
@@ -2166,7 +2119,11 @@ def admin_callbacks(call: types.CallbackQuery):
         ADMIN_STATE[uid] = {"step": "wait_new_admin"}
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:admins"))
-        bot.edit_message_text("➕ Yangi adminning <b>ID</b> raqamini yuboring yoki undan xabar forward qiling:", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="HTML")
+        bot.edit_message_text(
+            "➕ Yangi adminning <b>@username</b> ini, <b>ID</b> raqamini yuboring yoki undan xabar forward qiling:\n"
+            "<i>(Eslatma: @username bilan qo'shish uchun u avval botga /start bosgan bo'lishi kerak)</i>",
+            call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="HTML"
+        )
 
     elif action == "broadcast":
         ADMIN_STATE[uid] = {"step": "wait_broadcast_post"}
@@ -2187,7 +2144,7 @@ def admin_callbacks(call: types.CallbackQuery):
         ADMIN_STATE[uid] = {"step": "wait_ban_id"}
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(text="🔙 Orqaga", callback_data="adm:back"))
-        bot.edit_message_text("👤 Foydalanuvchi <b>Telegram ID</b> sini yuboring:", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="HTML")
+        bot.edit_message_text("👤 Foydalanuvchi <b>Telegram ID</b> sini yoki <b>@username</b> ini yuboring:", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="HTML")
 
     elif action == "clear_cache":
         with MEM_LOCK:
@@ -2198,8 +2155,9 @@ def admin_callbacks(call: types.CallbackQuery):
         TOP_COUNTRY_CACHE.clear()
         QUERY_RESULT_CACHE.clear()
         INLINE_RESULTS_CACHE.clear()
+        SEARCH_CACHE.clear()
         exec_immediate_pg("DELETE FROM media_cache")
-        bot.answer_callback_query(call.id, "⚡ Kesh tozalandi!", show_alert=True)
+        bot.answer_callback_query(call.id, "⚡ Barcha RAM va baza keshlari tozalandi!", show_alert=True)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("adm_ch_logs:") and is_admin(call.from_user.id))
 def adm_ch_logs_cb(call: types.CallbackQuery):
@@ -2442,28 +2400,58 @@ def handle_admin_wizard(message: types.Message):
         if message.forward_from:
             new_id = message.forward_from.id
             new_name = message.forward_from.first_name or "Admin"
-        elif message.text and message.text.strip().isdigit():
-            new_id = int(message.text.strip())
+        elif message.text:
+            raw = message.text.strip()
+            if raw.isdigit():
+                new_id = int(raw)
+            else:
+                uname = raw.lstrip("@").lower()
+                with MEM_LOCK:
+                    for u_id, u_info in MEM["users"].items():
+                        if u_info.get("username") == uname:
+                            new_id = u_id
+                            new_name = f"@{uname}"
+                            break
+                if not new_id:
+                    bot.reply_to(
+                        message,
+                        f"❌ <b>@{esc(uname)}</b> bazadan topilmadi. Avval o'sha foydalanuvchi botga <code>/start</code> bossin, so'ng qayta yuboring:",
+                        parse_mode="HTML"
+                    )
+                    return
         if new_id:
             add_admin_db(new_id, new_name)
             ADMIN_STATE.pop(uid, None)
             bot.reply_to(message, f"✅ <b>{esc(new_name)}</b> (<code>{new_id}</code>) admin qilindi!", parse_mode="HTML")
         else:
-            bot.reply_to(message, "❌ Noto'g'ri ID.")
+            bot.reply_to(message, "❌ Noto'g'ri @username yoki ID.")
 
-    elif step == "wait_ban_id" and message.text and message.text.strip().isdigit():
-        target_id = int(message.text.strip())
+    elif step == "wait_ban_id" and message.text:
+        raw = message.text.strip()
+        target_id = None
+        if raw.isdigit():
+            target_id = int(raw)
+        else:
+            uname = raw.lstrip("@").lower()
+            with MEM_LOCK:
+                for u_id, u_info in MEM["users"].items():
+                    if u_info.get("username") == uname:
+                        target_id = u_id
+                        break
+        if not target_id:
+            bot.reply_to(message, "❌ Foydalanuvchi topilmadi.")
+            return
         ADMIN_STATE.pop(uid, None)
         now = time.time()
         with MEM_LOCK:
             u = MEM["users"].get(target_id)
             new_status = 0 if (u and u["is_banned"] == 1) else 1
             if not u:
-                u = {"chat_type": "private", "lang": "", "is_banned": new_status, "is_left": 0, "joined_ts": now, "last_active": now}
+                u = {"chat_type": "private", "username": "", "lang": "", "is_banned": new_status, "is_left": 0, "joined_ts": now, "last_active": now}
                 MEM["users"][target_id] = u
             else:
                 u["is_banned"] = new_status
-            SYNC_QUEUE["users"][target_id] = (target_id, u["chat_type"], u["lang"], new_status, u["is_left"], u["joined_ts"], u["last_active"])
+            SYNC_QUEUE["users"][target_id] = (target_id, u["chat_type"], u.get("username", ""), u["lang"], new_status, u["is_left"], u["joined_ts"], u["last_active"])
         bot.reply_to(message, f"👤 ID <code>{target_id}</code>: <b>{'🚫 Bloklandi' if new_status == 1 else '✅ Blokdan chiqarildi'}</b>", parse_mode="HTML")
 
     elif step == "wait_broadcast_post":
@@ -2511,7 +2499,6 @@ def send_audio_fast(
     chat_id: int,
     item: dict,
     user_id: int = None,
-    with_video_btn: bool = False,
     reply_to_id: int = None
 ):
     uid = user_id or chat_id
@@ -2525,18 +2512,24 @@ def send_audio_fast(
     cache_id = f"aud:{url}"
     cap_ad = get_caption_ad_line()
     final_caption = build_media_caption(prefix_line="", ad_line=cap_ad) or None
+    bot_username = get_bot_username()
 
     def attach_buttons(song_title: str, target_url: str):
-        markup = types.InlineKeyboardMarkup()
+        markup = types.InlineKeyboardMarkup(row_width=2)
         fav_key = f"fav_{uid}_{int(time.time()*1000)}_{random.randint(10,99)}"
-        SEARCH_CACHE[fav_key] = {"title": song_title, "url": target_url}
-        row_btns = [types.InlineKeyboardButton(text=t(uid, "fav_add"), callback_data=f"fav_toggle:{fav_key}")]
-        if with_video_btn:
-            vid_key = f"vid_{chat_id}_{int(time.time()*1000)}_{random.randint(10,99)}"
-            SEARCH_CACHE[vid_key] = f"ytsearch1:{song_title}" if is_direct else target_url
-            row_btns.append(types.InlineKeyboardButton(text=t(uid, "dl_video_btn"), callback_data=f"get_vid:{vid_key}"))
-        markup.add(*row_btns)
-        markup.add(types.InlineKeyboardButton(text=t(uid, "share_inline_btn"), switch_inline_query=song_title[:60]))
+        _lru_set(SEARCH_CACHE, fav_key, {"title": song_title, "url": target_url}, MAX_SESSION_CACHE)
+
+        share_promo = (
+            f"🎵 {song_title}\n\n"
+            f"🔥 Istalgan qo'shiqni soniyalar ichida toping va yuklab oling!\n"
+            f"👉 @{bot_username}"
+        )
+        share_url = f"https://t.me/share/url?url={quote(f'https://t.me/{bot_username}')}&text={quote(share_promo)}"
+
+        markup.add(
+            types.InlineKeyboardButton(text=t(uid, "fav_add"), callback_data=f"fav_toggle:{fav_key}"),
+            types.InlineKeyboardButton(text=t(uid, "share_inline_btn"), url=share_url)
+        )
         ad_btn = get_ad_button()
         if ad_btn:
             markup.add(ad_btn)
@@ -2667,7 +2660,7 @@ def send_video_by_url(chat_id: int, url: str, user_id: int = None, reply_to_id: 
     cap_ad = get_caption_ad_line()
 
     cache_key = f"{chat_id}_{int(time.time()*1000)}"
-    SEARCH_CACHE[cache_key] = url
+    _lru_set(SEARCH_CACHE, cache_key, url, MAX_SESSION_CACHE)
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(text=t(uid, "dl_mp3_btn"), callback_data=f"extract_mp3:{cache_key}"))
     ad_btn = get_ad_button()
@@ -2736,10 +2729,10 @@ def extract_mp3_cb(call: types.CallbackQuery):
         bot.answer_callback_query(call.id, t(uid, "expired"), show_alert=True)
         return
     bot.answer_callback_query(call.id, "🎵")
-    send_audio_fast(call.message.chat.id, {"url": url, "title": "Audio", "raw_title": "Audio", "performer": "", "dur_sec": 0, "source": "yt"}, user_id=uid, with_video_btn=False)
+    send_audio_fast(call.message.chat.id, {"url": url, "title": "Audio", "raw_title": "Audio", "performer": "", "dur_sec": 0, "source": "yt"}, user_id=uid)
 
 # ==========================================
-# 12. SHAZAM, QIDIRUV, TOP (5 DAVLAT BAYROG'I) VA SEVIMLILAR
+# 12. SHAZAM (AVTOMATIK MP3), QIDIRUV (10 TA NATIJA), TOP VA SEVIMLILAR
 # ==========================================
 async def recognize_audio(file_path: str):
     shazam = Shazam()
@@ -2751,14 +2744,14 @@ def handle_shazam(message: types.Message):
         return
     uid = message.from_user.id
 
-    bot.send_chat_action(message.chat.id, "typing")
+    wait_msg = bot.reply_to(message, t(uid, "shazam_wait"), parse_mode="HTML")
     file_id = (
         message.voice.file_id if message.voice else
         message.audio.file_id if message.audio else
         message.video.file_id if message.video else
         message.video_note.file_id
     )
-    temp_file = f"downloads/shazam_{uid}_{message.message_id}.ogg"
+    temp_file = f"downloads/shazam_{uid}_{message.message_id}_{secrets.token_hex(3)}.ogg"
 
     try:
         file_info = bot.get_file(file_id)
@@ -2772,62 +2765,44 @@ def handle_shazam(message: types.Message):
         if track:
             title = track.get('title', "Noma'lum")
             subtitle = track.get('subtitle', 'Ijrochi')
-            cover_url = track.get('images', {}).get('coverarthq') or track.get('images', {}).get('coverart')
             full_track_name = f"{subtitle} - {title}"
 
-            shazam_key = f"shz_{uid}_{message.message_id}"
-            SEARCH_CACHE[shazam_key] = {'query': full_track_name, 'title': title, 'performer': subtitle}
+            try:
+                bot.edit_message_text(
+                    t(uid, "shazam_found", artist=esc(subtitle), title=esc(title)),
+                    message.chat.id, wait_msg.message_id, parse_mode="HTML"
+                )
+            except Exception:
+                pass
 
-            markup = types.InlineKeyboardMarkup()
-            markup.add(
-                types.InlineKeyboardButton(text=t(uid, "shazam_dl_btn"), callback_data=f"dl_shazam:{shazam_key}"),
-                types.InlineKeyboardButton(text=t(uid, "share_inline_btn"), switch_inline_query=full_track_name[:60])
-            )
-            ad_btn = get_ad_button()
-            if ad_btn:
-                markup.add(ad_btn)
+            fast_hits = _src_hitmotop(full_track_name, 2)
+            try:
+                bot.delete_message(message.chat.id, wait_msg.message_id)
+            except Exception:
+                pass
 
-            banner = get_banner_ad_line()
-            head = t(uid, "shazam_found", artist=esc(subtitle), title=esc(title))
-            caption = build_media_caption(head, banner)
-
-            if cover_url:
-                bot.send_photo(message.chat.id, cover_url, caption=caption, reply_to_message_id=message.message_id, reply_markup=markup, parse_mode="HTML")
+            if fast_hits:
+                send_audio_fast(message.chat.id, fast_hits[0], user_id=uid, reply_to_id=message.message_id)
             else:
-                bot.send_message(message.chat.id, caption, reply_to_message_id=message.message_id, reply_markup=markup, parse_mode="HTML")
+                send_audio_fast(
+                    message.chat.id,
+                    {"url": f"ytsearch1:{full_track_name}", "title": full_track_name, "raw_title": title, "performer": subtitle, "dur_sec": 0, "source": "yt"},
+                    user_id=uid,
+                    reply_to_id=message.message_id
+                )
         else:
-            bot.reply_to(message, t(uid, "shazam_not_found"), parse_mode="HTML")
+            bot.edit_message_text(t(uid, "shazam_not_found"), message.chat.id, wait_msg.message_id, parse_mode="HTML")
     except Exception:
-        bot.reply_to(message, t(uid, "shazam_not_found"), parse_mode="HTML")
+        try:
+            bot.edit_message_text(t(uid, "shazam_not_found"), message.chat.id, wait_msg.message_id, parse_mode="HTML")
+        except Exception:
+            pass
     finally:
         if os.path.exists(temp_file):
-            os.remove(temp_file)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("dl_shazam:"))
-def dl_shazam_cb(call: types.CallbackQuery):
-    uid = call.from_user.id
-    if call.message.chat.type == "private":
-        not_sub = check_subscription_fast(call.from_user)
-        if not_sub:
-            bot.answer_callback_query(call.id, t(uid, "sub_not_yet"), show_alert=True)
-            return
-    shazam_key = call.data.split(":", 1)[1]
-    data = SEARCH_CACHE.get(shazam_key)
-    if not data:
-        bot.answer_callback_query(call.id, t(uid, "expired"), show_alert=True)
-        return
-    bot.answer_callback_query(call.id, "🎵")
-
-    fast_hits = _src_hitmotop(data['query'], 3) or _src_jiosaavn(data['query'], 3)
-    if fast_hits:
-        send_audio_fast(call.message.chat.id, fast_hits[0], user_id=uid, with_video_btn=True)
-    else:
-        send_audio_fast(
-            call.message.chat.id,
-            {"url": f"ytsearch1:{data['query']}", "title": data['query'], "raw_title": data['title'], "performer": data['performer'], "dur_sec": 0, "source": "yt"},
-            user_id=uid,
-            with_video_btn=True
-        )
+            try:
+                os.remove(temp_file)
+            except Exception:
+                pass
 
 def build_search_page(user_id: int, page: int = 0):
     data = SEARCH_CACHE.get(f"srch_{user_id}")
@@ -2862,7 +2837,8 @@ def build_search_page(user_id: int, page: int = 0):
         markup.add(*flag_btns)
 
     btns = [types.InlineKeyboardButton(text=str(i + 1), callback_data=f"pick:{page}:{i}") for i in range(len(chunk))]
-    markup.add(*btns)
+    if btns:
+        markup.add(*btns)
 
     if total_pages > 1:
         next_page = (page + 1) if (page + 1) < total_pages else 0
@@ -2895,7 +2871,7 @@ def handle_text_search(message: types.Message):
             bot.reply_to(message, t(uid, "search_not_found"), parse_mode="HTML")
             return
 
-        SEARCH_CACHE[f"srch_{uid}"] = {'query': query, 'entries': entries, 'mode': 'search'}
+        _lru_set(SEARCH_CACHE, f"srch_{uid}", {'query': query, 'entries': entries, 'mode': 'search'}, MAX_SESSION_CACHE)
         text, markup = build_search_page(uid, page=0)
         bot.reply_to(message, text, reply_markup=markup, parse_mode="HTML")
         prefetch_top_results(entries)
@@ -2949,31 +2925,15 @@ def pick_music_cb(call: types.CallbackQuery):
 
     chosen = entries[real_idx]
     bot.answer_callback_query(call.id, "🎵")
-    send_audio_fast(call.message.chat.id, chosen, user_id=uid, with_video_btn=True)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("get_vid:"))
-def get_vid_cb(call: types.CallbackQuery):
-    uid = call.from_user.id
-    if call.message.chat.type == "private":
-        not_sub = check_subscription_fast(call.from_user)
-        if not_sub:
-            bot.answer_callback_query(call.id, t(uid, "sub_not_yet"), show_alert=True)
-            return
-    vid_key = call.data.split(":", 1)[1]
-    url = SEARCH_CACHE.get(vid_key)
-    if not url:
-        bot.answer_callback_query(call.id, t(uid, "expired"), show_alert=True)
-        return
-    bot.answer_callback_query(call.id, "🎬")
-    send_video_by_url(call.message.chat.id, url, user_id=uid, reply_to_id=None)
+    send_audio_fast(call.message.chat.id, chosen, user_id=uid)
 
 # ==========================================
-# 13. INLINE MODE
+# 13. INLINE MODE (@bot_username ...)
 # ==========================================
 @bot.inline_handler(func=lambda query: True)
 def inline_music_search(inline_query: types.InlineQuery):
     uid = inline_query.from_user.id
-    register_chat(uid, "private")
+    register_chat(uid, "private", getattr(inline_query.from_user, "username", ""))
     if is_user_banned(uid):
         return
 
@@ -3010,7 +2970,7 @@ def inline_music_search(inline_query: types.InlineQuery):
             )
         else:
             token = f"inl_{secrets.token_hex(6)}"
-            INLINE_RESULTS_CACHE[token] = item
+            _lru_set(INLINE_RESULTS_CACHE, token, item, 1000)
             msg_content = types.InputTextMessageContent(
                 message_text=f"🎵 <b>{esc(title)}</b>\n⏳ <i>Yuklanmoqda...</i>",
                 parse_mode="HTML"
@@ -3118,7 +3078,7 @@ def chosen_inline_audio_loader(chosen: types.ChosenInlineResult):
             os.remove(aud_file)
 
 # ==========================================
-# 14. RENDER HEALTH-CHECK SERVER VA ISHGA TUSHIRISH
+# 14. RENDER HEALTH-CHECK SERVER VA 24/7 ISHGA TUSHIRISH
 # ==========================================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -3173,6 +3133,8 @@ if __name__ == "__main__":
     init_and_load_supabase()
     threading.Thread(target=start_render_web_server, daemon=True).start()
     threading.Thread(target=background_supabase_sync_worker, daemon=True).start()
+    bot.remove_webhook()
+    time.sleep(1)
     print("🚀 Tarona Bot | 0.000s Zero-Latency + Supabase RAM ishga tushdi...")
     while True:
         try:
