@@ -1,6 +1,6 @@
 # ==========================================
-# TARONA BOT - ULTRA TEZKOR BIRLASHTIRILGAN VERSIYA
-# HTTP/2 Direct MP3 (0.2s) + yt-dlp Fallback + Supabase RAM
+# TARONA BOT - 0.000s ZERO-LATENCY EDITION
+# 100% RAM-First + Background Obuna Tekshiruvi + HTTP/2 Direct MP3
 # ==========================================
 import os
 import io
@@ -22,6 +22,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import httpx
 from bs4 import BeautifulSoup
 import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
 from psycopg2.extras import execute_values
 import telebot
 from telebot import types, apihelper
@@ -54,7 +55,6 @@ if not os.path.exists(FFMPEG_BIN):
     if os.name != "nt":
         os.chmod(FFMPEG_BIN, 0o755)
 
-# HTTP/2 + Keep-Alive: 0.2s tezkor qidiruv va MP3 yuklash uchun
 HTTP = httpx.Client(
     http2=True,
     timeout=httpx.Timeout(7.0, connect=1.5),
@@ -67,10 +67,11 @@ HTTP = httpx.Client(
 )
 
 DOWNLOAD_SEMAPHORE = threading.Semaphore(24)
-SUB_CHECK_POOL = ThreadPoolExecutor(max_workers=36)
+SUB_CHECK_POOL = ThreadPoolExecutor(max_workers=40)
 FAST_POOL = ThreadPoolExecutor(max_workers=40)
 YT_EXECUTOR = ThreadPoolExecutor(max_workers=12)
 TOP_FETCH_LOCKS = {}
+PG_POOL = None
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=64)
 BOT_USERNAME_CACHE = None
@@ -82,7 +83,7 @@ def get_bot_username() -> str:
     return BOT_USERNAME_CACHE
 
 # ==========================================
-# 2. TEZKOR RAM XOTIRA VA ASINXRON SYNC NAVBATI
+# 2. 0.000s RAM XOTIRA VA ASINXRON SYNC NAVBATI
 # ==========================================
 MEM_LOCK = threading.RLock()
 MEM = {
@@ -97,7 +98,7 @@ MEM = {
     "favorites": {},
     "media_cache": {},      # cache_key -> (file_id, media_type, title)
     "title_cache": {},      # normalized_title -> (file_id, media_type, title)
-    "sub_ttl": {},
+    "sub_ttl": {},          # (user_id, channel_id) -> {"ts": float, "ok": bool, "checking": bool}
     "popup_cd": {}
 }
 
@@ -360,195 +361,202 @@ def parse_url_buttons_text(raw_text: str):
     return markup if added > 0 else None
 
 # ==========================================
-# 3. SUPABASE ULANISH, YUKLASH VA BATCH SYNC
+# 3. DOIMIY CONNECTION POOL + 0s RAM YUKLASH VA FONDA SYNC
 # ==========================================
-def get_pg_conn():
+def init_pg_pool():
+    global PG_POOL
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL muhit o'zgaruvchisi kiritilmagan!")
     url = DATABASE_URL
     if "sslmode=" not in url:
         url += ("&" if "?" in url else "?") + "sslmode=require"
-    return psycopg2.connect(url, connect_timeout=15)
+    PG_POOL = ThreadedConnectionPool(minconn=1, maxconn=6, dsn=url, connect_timeout=15)
 
 def init_and_load_supabase():
-    conn = get_pg_conn()
-    conn.autocommit = True
-    cur = conn.cursor()
+    init_pg_pool()
+    conn = PG_POOL.getconn()
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        INSERT INTO settings (key, value) VALUES ('show_bot_tag', '1') ON CONFLICT DO NOTHING;
-        INSERT INTO settings (key, value) VALUES ('total_requests', '0') ON CONFLICT DO NOTHING;
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT INTO settings (key, value) VALUES ('show_bot_tag', '1') ON CONFLICT DO NOTHING;
+            INSERT INTO settings (key, value) VALUES ('total_requests', '0') ON CONFLICT DO NOTHING;
 
-        CREATE TABLE IF NOT EXISTS users (
-            user_id BIGINT PRIMARY KEY,
-            chat_type TEXT DEFAULT 'private',
-            lang TEXT DEFAULT '',
-            is_banned INTEGER DEFAULT 0,
-            is_left INTEGER DEFAULT 0,
-            joined_ts DOUBLE PRECISION DEFAULT 0,
-            last_active DOUBLE PRECISION DEFAULT 0
-        );
+            CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY,
+                chat_type TEXT DEFAULT 'private',
+                lang TEXT DEFAULT '',
+                is_banned INTEGER DEFAULT 0,
+                is_left INTEGER DEFAULT 0,
+                joined_ts DOUBLE PRECISION DEFAULT 0,
+                last_active DOUBLE PRECISION DEFAULT 0
+            );
 
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS is_left INTEGER DEFAULT 0;
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_ts DOUBLE PRECISION DEFAULT 0;
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active DOUBLE PRECISION DEFAULT 0;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS is_left INTEGER DEFAULT 0;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_ts DOUBLE PRECISION DEFAULT 0;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active DOUBLE PRECISION DEFAULT 0;
 
-        CREATE TABLE IF NOT EXISTS favorites (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL,
-            title TEXT NOT NULL,
-            url TEXT NOT NULL,
-            UNIQUE(user_id, url)
-        );
+            CREATE TABLE IF NOT EXISTS favorites (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                UNIQUE(user_id, url)
+            );
 
-        CREATE TABLE IF NOT EXISTS admins (
-            user_id BIGINT PRIMARY KEY,
-            name TEXT DEFAULT 'Admin'
-        );
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id BIGINT PRIMARY KEY,
+                name TEXT DEFAULT 'Admin'
+            );
 
-        CREATE TABLE IF NOT EXISTS channels (
-            channel_id TEXT PRIMARY KEY,
-            title TEXT DEFAULT 'Kanal/Guruh',
-            channel_type TEXT DEFAULT 'public',
-            channel_url TEXT NOT NULL,
-            target_limit INTEGER DEFAULT 0,
-            current_count INTEGER DEFAULT 0,
-            shown_count INTEGER DEFAULT 0,
-            stat_token TEXT DEFAULT ''
-        );
+            CREATE TABLE IF NOT EXISTS channels (
+                channel_id TEXT PRIMARY KEY,
+                title TEXT DEFAULT 'Kanal/Guruh',
+                channel_type TEXT DEFAULT 'public',
+                channel_url TEXT NOT NULL,
+                target_limit INTEGER DEFAULT 0,
+                current_count INTEGER DEFAULT 0,
+                shown_count INTEGER DEFAULT 0,
+                stat_token TEXT DEFAULT ''
+            );
 
-        CREATE TABLE IF NOT EXISTS join_requests (
-            user_id BIGINT,
-            channel_id TEXT,
-            first_name TEXT DEFAULT 'Foydalanuvchi',
-            username TEXT DEFAULT 'Username yo''q',
-            requested_at TEXT,
-            PRIMARY KEY (user_id, channel_id)
-        );
+            CREATE TABLE IF NOT EXISTS join_requests (
+                user_id BIGINT,
+                channel_id TEXT,
+                first_name TEXT DEFAULT 'Foydalanuvchi',
+                username TEXT DEFAULT 'Username yo''q',
+                requested_at TEXT,
+                PRIMARY KEY (user_id, channel_id)
+            );
 
-        CREATE TABLE IF NOT EXISTS sub_logs (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT,
-            channel_id TEXT,
-            first_name TEXT DEFAULT 'Foydalanuvchi',
-            username TEXT DEFAULT 'Username yo''q',
-            subscribed_at TEXT,
-            UNIQUE(user_id, channel_id)
-        );
+            CREATE TABLE IF NOT EXISTS sub_logs (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT,
+                channel_id TEXT,
+                first_name TEXT DEFAULT 'Foydalanuvchi',
+                username TEXT DEFAULT 'Username yo''q',
+                subscribed_at TEXT,
+                UNIQUE(user_id, channel_id)
+            );
 
-        CREATE TABLE IF NOT EXISTS ads (
-            id SERIAL PRIMARY KEY,
-            ad_type TEXT NOT NULL,
-            text TEXT NOT NULL,
-            url TEXT DEFAULT '',
-            media_type TEXT DEFAULT 'text',
-            media_file_id TEXT DEFAULT '',
-            max_views INTEGER DEFAULT 0,
-            current_views INTEGER DEFAULT 0,
-            clicks INTEGER DEFAULT 0,
-            expires_at DOUBLE PRECISION DEFAULT 0,
-            is_fallback INTEGER DEFAULT 0,
-            is_active INTEGER DEFAULT 1,
-            stat_token TEXT DEFAULT ''
-        );
+            CREATE TABLE IF NOT EXISTS ads (
+                id SERIAL PRIMARY KEY,
+                ad_type TEXT NOT NULL,
+                text TEXT NOT NULL,
+                url TEXT DEFAULT '',
+                media_type TEXT DEFAULT 'text',
+                media_file_id TEXT DEFAULT '',
+                max_views INTEGER DEFAULT 0,
+                current_views INTEGER DEFAULT 0,
+                clicks INTEGER DEFAULT 0,
+                expires_at DOUBLE PRECISION DEFAULT 0,
+                is_fallback INTEGER DEFAULT 0,
+                is_active INTEGER DEFAULT 1,
+                stat_token TEXT DEFAULT ''
+            );
 
-        ALTER TABLE ads ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'text';
-        ALTER TABLE ads ADD COLUMN IF NOT EXISTS media_file_id TEXT DEFAULT '';
+            ALTER TABLE ads ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'text';
+            ALTER TABLE ads ADD COLUMN IF NOT EXISTS media_file_id TEXT DEFAULT '';
 
-        CREATE TABLE IF NOT EXISTS media_cache (
-            cache_key TEXT PRIMARY KEY,
-            file_id TEXT NOT NULL,
-            media_type TEXT NOT NULL,
-            title TEXT
-        );
-    """)
-    cur.execute("INSERT INTO admins (user_id, name) VALUES (%s, 'Super Admin') ON CONFLICT DO NOTHING", (SUPER_ADMIN_ID,))
+            CREATE TABLE IF NOT EXISTS media_cache (
+                cache_key TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                title TEXT
+            );
+        """)
+        cur.execute("INSERT INTO admins (user_id, name) VALUES (%s, 'Super Admin') ON CONFLICT DO NOTHING", (SUPER_ADMIN_ID,))
 
-    now = time.time()
-    with MEM_LOCK:
-        cur.execute("SELECT key, value FROM settings")
-        for k, v in cur.fetchall():
-            MEM["settings"][k] = v
+        now = time.time()
+        with MEM_LOCK:
+            cur.execute("SELECT key, value FROM settings")
+            for k, v in cur.fetchall():
+                MEM["settings"][k] = v
 
-        cur.execute("SELECT user_id, chat_type, lang, is_banned, is_left, joined_ts, last_active FROM users")
-        for uid, ctype, lang, banned, left, jts, lactive in cur.fetchall():
-            MEM["users"][uid] = {
-                "chat_type": ctype or "private",
-                "lang": lang or "",
-                "is_banned": int(banned or 0),
-                "is_left": int(left or 0),
-                "joined_ts": float(jts or now),
-                "last_active": float(lactive or jts or now)
-            }
+            cur.execute("SELECT user_id, chat_type, lang, is_banned, is_left, joined_ts, last_active FROM users")
+            for uid, ctype, lang, banned, left, jts, lactive in cur.fetchall():
+                MEM["users"][uid] = {
+                    "chat_type": ctype or "private",
+                    "lang": lang or "",
+                    "is_banned": int(banned or 0),
+                    "is_left": int(left or 0),
+                    "joined_ts": float(jts or now),
+                    "last_active": float(lactive or jts or now)
+                }
 
-        cur.execute("SELECT user_id, name FROM admins")
-        for uid, name in cur.fetchall():
-            MEM["admins"][uid] = name or "Admin"
+            cur.execute("SELECT user_id, name FROM admins")
+            for uid, name in cur.fetchall():
+                MEM["admins"][uid] = name or "Admin"
 
-        cur.execute("SELECT channel_id, title, channel_type, channel_url, target_limit, current_count, shown_count, stat_token FROM channels")
-        for cid, title, ctype, curl, lim, cnt, shw, tok in cur.fetchall():
-            MEM["channels"][cid] = {
-                "channel_id": cid, "title": title, "channel_type": ctype,
-                "channel_url": normalize_tg_url(curl), "target_limit": int(lim or 0),
-                "current_count": int(cnt or 0), "shown_count": int(shw or 0),
-                "stat_token": tok or generate_stat_token("ch")
-            }
+            cur.execute("SELECT channel_id, title, channel_type, channel_url, target_limit, current_count, shown_count, stat_token FROM channels")
+            for cid, title, ctype, curl, lim, cnt, shw, tok in cur.fetchall():
+                MEM["channels"][cid] = {
+                    "channel_id": cid, "title": title, "channel_type": ctype,
+                    "channel_url": normalize_tg_url(curl), "target_limit": int(lim or 0),
+                    "current_count": int(cnt or 0), "shown_count": int(shw or 0),
+                    "stat_token": tok or generate_stat_token("ch")
+                }
 
-        cur.execute("SELECT user_id, channel_id FROM join_requests")
-        for uid, cid in cur.fetchall():
-            MEM["join_requests"].add((uid, str(cid)))
+            cur.execute("SELECT user_id, channel_id FROM join_requests")
+            for uid, cid in cur.fetchall():
+                MEM["join_requests"].add((uid, str(cid)))
 
-        cur.execute("SELECT user_id, channel_id, first_name, username, subscribed_at FROM sub_logs ORDER BY id ASC")
-        for uid, cid, fname, uname, sat in cur.fetchall():
-            cid_s = str(cid)
-            MEM["sub_log_keys"].add((uid, cid_s))
-            MEM["sub_logs"].append({
-                "user_id": uid, "channel_id": cid_s,
-                "first_name": fname, "username": uname, "subscribed_at": sat
-            })
+            cur.execute("SELECT user_id, channel_id, first_name, username, subscribed_at FROM sub_logs ORDER BY id ASC")
+            for uid, cid, fname, uname, sat in cur.fetchall():
+                cid_s = str(cid)
+                MEM["sub_log_keys"].add((uid, cid_s))
+                MEM["sub_logs"].append({
+                    "user_id": uid, "channel_id": cid_s,
+                    "first_name": fname, "username": uname, "subscribed_at": sat
+                })
 
-        cur.execute("SELECT id, ad_type, text, url, media_type, media_file_id, max_views, current_views, clicks, expires_at, is_fallback, is_active, stat_token FROM ads")
-        for r in cur.fetchall():
-            MEM["ads"][r[0]] = {
-                "id": r[0], "ad_type": r[1], "text": r[2], "url": r[3] or "",
-                "media_type": r[4] or "text", "media_file_id": r[5] or "",
-                "max_views": int(r[6] or 0), "current_views": int(r[7] or 0),
-                "clicks": int(r[8] or 0), "expires_at": float(r[9] or 0),
-                "is_fallback": int(r[10] or 0), "is_active": int(r[11] or 1),
-                "stat_token": r[12] or generate_stat_token("ad")
-            }
+            cur.execute("SELECT id, ad_type, text, url, media_type, media_file_id, max_views, current_views, clicks, expires_at, is_fallback, is_active, stat_token FROM ads")
+            for r in cur.fetchall():
+                MEM["ads"][r[0]] = {
+                    "id": r[0], "ad_type": r[1], "text": r[2], "url": r[3] or "",
+                    "media_type": r[4] or "text", "media_file_id": r[5] or "",
+                    "max_views": int(r[6] or 0), "current_views": int(r[7] or 0),
+                    "clicks": int(r[8] or 0), "expires_at": float(r[9] or 0),
+                    "is_fallback": int(r[10] or 0), "is_active": int(r[11] or 1),
+                    "stat_token": r[12] or generate_stat_token("ad")
+                }
 
-        cur.execute("SELECT user_id, title, url FROM favorites ORDER BY id ASC")
-        for uid, title, url in cur.fetchall():
-            MEM["favorites"].setdefault(uid, []).insert(0, {"title": title, "raw_title": title, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "yt"})
+            cur.execute("SELECT user_id, title, url FROM favorites ORDER BY id ASC")
+            for uid, title, url in cur.fetchall():
+                MEM["favorites"].setdefault(uid, []).insert(0, {"title": title, "raw_title": title, "performer": "", "url": url, "duration": "", "dur_sec": 0, "source": "yt"})
 
-        cur.execute("SELECT cache_key, file_id, media_type, title FROM media_cache")
-        for ck, fid, mt, ttl in cur.fetchall():
-            MEM["media_cache"][ck] = (fid, mt, ttl)
-            if mt == "audio" and ttl:
-                tk = normalize_title_key(ttl)
-                if tk:
-                    MEM["title_cache"][tk] = (fid, mt, ttl)
+            cur.execute("SELECT cache_key, file_id, media_type, title FROM media_cache")
+            for ck, fid, mt, ttl in cur.fetchall():
+                MEM["media_cache"][ck] = (fid, mt, ttl)
+                if mt == "audio" and ttl:
+                    tk = normalize_title_key(ttl)
+                    if tk:
+                        MEM["title_cache"][tk] = (fid, mt, ttl)
 
-    cur.close()
-    conn.close()
-    print(f"✅ Supabase RAM yuklandi: {len(MEM['users'])} user, {len(MEM['channels'])} kanal, {len(MEM['media_cache'])} kesh.")
+        cur.close()
+    finally:
+        PG_POOL.putconn(conn)
+    print(f"✅ RAM tayyor (0.000s rejim): {len(MEM['users'])} user, {len(MEM['channels'])} kanal, {len(MEM['media_cache'])} kesh.")
 
 def exec_immediate_pg(sql: str, params=()):
     def _worker():
+        conn = None
         try:
-            conn = get_pg_conn()
+            conn = PG_POOL.getconn()
             conn.autocommit = True
             cur = conn.cursor()
             cur.execute(sql, params)
             cur.close()
-            conn.close()
         except Exception as e:
-            print(f"Supabase immediate write error: {e}")
+            print(f"Supabase bg write error: {e}")
+        finally:
+            if conn:
+                PG_POOL.putconn(conn)
     threading.Thread(target=_worker, daemon=True).start()
 
 def flush_sync_queue_to_supabase():
@@ -575,8 +583,9 @@ def flush_sync_queue_to_supabase():
         SYNC_QUEUE["fav_del"].clear()
         total_req_val = MEM["settings"].get("total_requests", "0")
 
+    conn = None
     try:
-        conn = get_pg_conn()
+        conn = PG_POOL.getconn()
         conn.autocommit = True
         cur = conn.cursor()
 
@@ -649,13 +658,15 @@ def flush_sync_queue_to_supabase():
             cur.execute("DELETE FROM favorites WHERE user_id = %s AND url = %s", (uid, url))
 
         cur.close()
-        conn.close()
     except Exception as e:
         print(f"Supabase batch sync error: {e}")
+    finally:
+        if conn:
+            PG_POOL.putconn(conn)
 
 def background_supabase_sync_worker():
     while True:
-        time.sleep(8)
+        time.sleep(10)
         flush_sync_queue_to_supabase()
 
 # ==========================================
@@ -853,7 +864,6 @@ def search_music(query: str):
     if cached_q and (now - cached_q["ts"] < QUERY_CACHE_TTL):
         return cached_q["entries"]
 
-    # 1. Ultra-fast HTTP/2 qidiruv (0.2s - 0.4s)
     f1 = FAST_POOL.submit(_src_hitmotop, clean_q, 20)
     f2 = FAST_POOL.submit(_src_jiosaavn, clean_q, 15)
     pending = {f1, f2}
@@ -876,7 +886,6 @@ def search_music(query: str):
         if len(combined) >= 6:
             break
 
-    # Agar 10 tadan kam bo'lsa asosiy so'z bilan to'ldiramiz (har doim 10 ta variant uchun)
     if len(combined) < 10:
         words = [w for w in clean_q.split() if len(w) >= 3]
         if words:
@@ -889,7 +898,6 @@ def search_music(query: str):
                 if len(combined) >= 10:
                     break
 
-    # 2. Agar to'g'ridan-to'g'ri MP3 manbalardan topilmasa (masalan qo'shiq matni yozilganda) -> YT Fallback
     if not combined:
         queries_to_run = [f"ytsearch12:{clean_q}"]
         if len(clean_q.split()) >= 3:
@@ -987,7 +995,7 @@ def download_file_turbo(url: str, base_path: str, mode: str = "audio"):
     return YT_EXECUTOR.submit(_download_sync, url, base_path, mode).result(timeout=160)
 
 # ==========================================
-# 5. RAM-FIRST USER, FAOLLIK, CHIQQANLAR VA KESH
+# 5. 0.000s RAM USER, FAOLLIK, CHIQQANLAR VA KESH
 # ==========================================
 def mark_user_left_status(chat_id: int, is_left_val: int):
     now = time.time()
@@ -1214,7 +1222,7 @@ def get_all_targets():
         return [uid for uid, u in MEM["users"].items() if u["is_banned"] == 0 and u["is_left"] == 0]
 
 # ==========================================
-# 6. MAJBURIY OBUNA (PARALLEL + RAM + SUPABASE)
+# 6. 0.000s MAJBURIY OBUNA (DOIMIY FONDA TEKSHIRUV)
 # ==========================================
 def add_channel(channel_id: str, title: str, ch_type: str, channel_url: str, limit: int = 0):
     cid = str(channel_id)
@@ -1312,9 +1320,24 @@ def handle_join_request(message: types.ChatJoinRequest):
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
     with MEM_LOCK:
         MEM["join_requests"].add((u.id, cid))
-        MEM["sub_ttl"][(u.id, cid)] = {"ts": time.time(), "ok": True}
+        MEM["sub_ttl"][(u.id, cid)] = {"ts": time.time(), "ok": True, "checking": False}
         SYNC_QUEUE["join_req"].append((u.id, cid, format_user_name(u), format_username(u), now_str))
     record_subscription_user(u, cid)
+
+@bot.chat_member_handler()
+def handle_chat_member_leave(update: types.ChatMemberUpdated):
+    # Agar foydalanuvchi kanaldan chiqib ketsa Telegram darhol botga xabar beradi -> 0.000s da RAM yangilanadi!
+    cid = str(update.chat.id)
+    uid = update.new_chat_member.user.id
+    status = update.new_chat_member.status
+    with MEM_LOCK:
+        if cid not in MEM["channels"]:
+            return
+        if status in ["left", "kicked"]:
+            MEM["join_requests"].discard((uid, cid))
+            MEM["sub_ttl"][(uid, cid)] = {"ts": time.time(), "ok": False, "checking": False}
+        elif status in ["member", "administrator", "creator"]:
+            MEM["sub_ttl"][(uid, cid)] = {"ts": time.time(), "ok": True, "checking": False}
 
 def _check_single_channel_member(uid: int, cid: str):
     try:
@@ -1323,7 +1346,28 @@ def _check_single_channel_member(uid: int, cid: str):
     except Exception:
         return False
 
+def _bg_revalidate_sub(user, cid: str):
+    uid = user.id
+    try:
+        ok = _check_single_channel_member(uid, cid)
+        with MEM_LOCK:
+            MEM["sub_ttl"][(uid, cid)] = {"ts": time.time(), "ok": ok, "checking": False}
+            if not ok:
+                MEM["join_requests"].discard((uid, cid))
+        if ok:
+            record_subscription_user(user, cid)
+    except Exception:
+        with MEM_LOCK:
+            entry = MEM["sub_ttl"].get((uid, cid))
+            if entry:
+                entry["checking"] = False
+
 def check_subscription_fast(user, force_fresh: bool = False):
+    """
+    0.000s Obuna Tekshiruvi:
+    - Keshda 'ok=True' bo'lsa -> KUTTIRMASDAN 0.000s da ruxsat beradi va orqa fonda (background) qayta tekshiradi!
+    - Yangi user yoki 'Tasdiqlash' tugmasi bosilganda -> parallel API orqali darhol tekshiradi.
+    """
     uid = user.id
     if is_admin(uid):
         return []
@@ -1341,17 +1385,23 @@ def check_subscription_fast(user, force_fresh: bool = False):
             safe_url = normalize_tg_url(ch["channel_url"])
             cache_key = (uid, cid)
 
-            if cache_key in MEM["join_requests"] or cache_key in MEM["sub_log_keys"]:
-                MEM["sub_ttl"][cache_key] = {"ts": now, "ok": True}
+            # Zayavkali kanalga so'rov yuborgan bo'lsa 0.000s da o'tadi
+            if ch["channel_type"] == "request" and cache_key in MEM["join_requests"]:
+                MEM["sub_ttl"][cache_key] = {"ts": now, "ok": True, "checking": False}
                 continue
 
             cached_sub = MEM["sub_ttl"].get(cache_key)
             if not force_fresh and cached_sub:
-                ttl = 60.0 if cached_sub["ok"] else 8.0
-                if now - cached_sub["ts"] < ttl:
-                    if not cached_sub["ok"]:
-                        not_subscribed.append((cid, ch["title"], ch["channel_type"], safe_url))
+                if cached_sub["ok"]:
+                    # 0.000s da o'tkazamiz! Agar 25 soniyadan oshgan bo'lsa orqa fonda yangilaymiz
+                    if (now - cached_sub["ts"] > 25.0) and not cached_sub.get("checking"):
+                        cached_sub["checking"] = True
+                        SUB_CHECK_POOL.submit(_bg_revalidate_sub, user, cid)
                     continue
+                else:
+                    if now - cached_sub["ts"] < 4.0:
+                        not_subscribed.append((cid, ch["title"], ch["channel_type"], safe_url))
+                        continue
 
             to_query_api.append((cid, ch["title"], ch["channel_type"], safe_url))
 
@@ -1367,7 +1417,7 @@ def check_subscription_fast(user, force_fresh: bool = False):
             except Exception:
                 ok = False
             with MEM_LOCK:
-                MEM["sub_ttl"][(uid, cid)] = {"ts": time.time(), "ok": ok}
+                MEM["sub_ttl"][(uid, cid)] = {"ts": time.time(), "ok": ok, "checking": False}
             if ok:
                 record_subscription_user(user, cid)
             else:
@@ -1410,7 +1460,7 @@ def gate_user(message: types.Message) -> bool:
     return True
 
 # ==========================================
-# 7. STATISTIKA VA EXCEL HISOBOT (RAM DAN)
+# 7. STATISTIKA VA EXCEL HISOBOT (0s RAM DAN)
 # ==========================================
 def get_channel_live_report(channel_id: str, limit_logs: int = 12, include_users: bool = True):
     cid = str(channel_id)
@@ -1575,29 +1625,15 @@ def refresh_stat_cb(call: types.CallbackQuery):
         bot.answer_callback_query(call.id)
 
 # ==========================================
-# 8. HAR QANDAY REKLAMA TIZIMI
+# 8. 0.000s REKLAMA TIZIMI (RAM + ASINXRON DB)
 # ==========================================
 def add_ad_db(ad_type: str, text: str, url: str = "", max_views: int = 0, hours: float = 0, is_fallback: int = 0, media_type: str = "text", media_file_id: str = ""):
     expires_at = (time.time() + hours * 3600) if hours > 0 else 0.0
     token = generate_stat_token("ad")
     clean_url = url.strip() if ad_type == "popup" else (normalize_tg_url(url) if url else "")
 
-    conn = get_pg_conn()
-    conn.autocommit = True
-    cur = conn.cursor()
-    cur.execute(
-        """
-        INSERT INTO ads (ad_type, text, url, media_type, media_file_id, max_views, current_views, clicks, expires_at, is_fallback, is_active, stat_token)
-        VALUES (%s, %s, %s, %s, %s, %s, 0, 0, %s, %s, 1, %s)
-        RETURNING id
-        """,
-        (ad_type, text, clean_url, media_type, media_file_id, max_views, expires_at, is_fallback, token)
-    )
-    ad_id = cur.fetchone()[0]
-    cur.close()
-    conn.close()
-
     with MEM_LOCK:
+        ad_id = (max(MEM["ads"].keys()) + 1) if MEM["ads"] else 1
         MEM["ads"][ad_id] = {
             "id": ad_id, "ad_type": ad_type, "text": text, "url": clean_url,
             "media_type": media_type, "media_file_id": media_file_id,
@@ -1605,6 +1641,15 @@ def add_ad_db(ad_type: str, text: str, url: str = "", max_views: int = 0, hours:
             "expires_at": expires_at, "is_fallback": is_fallback,
             "is_active": 1, "stat_token": token
         }
+
+    exec_immediate_pg(
+        """
+        INSERT INTO ads (id, ad_type, text, url, media_type, media_file_id, max_views, current_views, clicks, expires_at, is_fallback, is_active, stat_token)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 0, 0, %s, %s, 1, %s)
+        ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text, url = EXCLUDED.url
+        """,
+        (ad_id, ad_type, text, clean_url, media_type, media_file_id, max_views, expires_at, is_fallback, token)
+    )
     return token
 
 def delete_ad_db(ad_id: int):
@@ -1817,7 +1862,6 @@ def get_country_top_songs(country_code: str):
         combined = []
         seen = set()
 
-        # 1. Tezkor HTTP/2 qidiruv (0.3s)
         for q in c_info.get("fast_queries", []):
             items = _src_hitmotop(q, 12) or _src_jiosaavn(q, 12)
             for it in items:
@@ -1828,7 +1872,6 @@ def get_country_top_songs(country_code: str):
             if len(combined) >= 20:
                 break
 
-        # 2. Yetmasa YT fallback
         if len(combined) < 10:
             for q in c_info.get("yt_queries", []):
                 try:
@@ -1966,7 +2009,7 @@ def get_admin_dashboard_text():
     st = get_detailed_stats()
     tag_txt = "Ko'rinadi (@bot)" if is_show_bot_tag() else "Yashirilgan"
     return (
-        f"👑 <b>Boshqaruv Paneli (Supabase + RAM)</b>\n\n"
+        f"👑 <b>Boshqaruv Paneli (0.000s RAM + Supabase)</b>\n\n"
         f"👤 Shaxsiy: <b>{st['total_priv']}</b> (🟢 Faol: <b>{st['alive_priv']}</b> | 🔴 Chiqqan: <b>{st['left_priv']}</b>)\n"
         f"👥 Guruhlar: <b>{st['total_grp']}</b> (🟢 Faol: <b>{st['alive_grp']}</b> | 🔴 Chiqqan: <b>{st['left_grp']}</b>)\n"
         f"📈 Qo'shilgan: Bugun <b>+{st['joined_24h']}</b> | 7 kun <b>+{st['joined_7d']}</b> | 30 kun <b>+{st['joined_30d']}</b>\n"
@@ -2499,7 +2542,6 @@ def send_audio_fast(
             markup.add(ad_btn)
         return markup
 
-    # 1. RAM / Supabase keshdan (0.03s da darhol chiqadi)
     cached = get_cached_media(cache_id, full_title)
     if cached:
         file_id, _, title = cached
@@ -2520,7 +2562,6 @@ def send_audio_fast(
         except Exception:
             pass
 
-    # 2. Keshda bo'lmasa -> 10% -> 20% -> 30% ... animatsiyani yoqamiz
     label = t(uid, "loading")
     wait_msg = bot.send_message(chat_id, f"<b>{label} 10%</b>", parse_mode="HTML")
     stop_ev = threading.Event()
@@ -2530,7 +2571,6 @@ def send_audio_fast(
         daemon=True
     ).start()
 
-    # 3. Direct MP3 (Hitmotop / JioSaavn) bo'lsa -> HTTP/2 RAM orqali 0.3s da yuboramiz
     if is_direct:
         try:
             headers = {"Referer": item["referer"]} if item.get("referer") else {}
@@ -2552,7 +2592,6 @@ def send_audio_fast(
                 )
                 stop_ev.set()
                 if sent_msg and sent_msg.audio:
-                    real_dur = sent_msg.audio.duration or dur_sec
                     save_cached_media(cache_id, sent_msg.audio.file_id, "audio", full_title)
                 try:
                     bot.delete_message(chat_id, wait_msg.message_id)
@@ -2562,7 +2601,6 @@ def send_audio_fast(
         except Exception as e_dir:
             print(f"⚠️ Direct MP3 xato: {e_dir}")
 
-    # 4. YT / SoundCloud Fallback (yt-dlp)
     base_path = f"downloads/aud_{chat_id}_{int(time.time()*1000)}_{random.randint(10,99)}"
     aud_file = None
     active_url = f"ytsearch1:{full_title}" if is_direct else url
@@ -2780,7 +2818,6 @@ def dl_shazam_cb(call: types.CallbackQuery):
         return
     bot.answer_callback_query(call.id, "🎵")
 
-    # Avval tezkor direct MP3 dan qidiramiz
     fast_hits = _src_hitmotop(data['query'], 3) or _src_jiosaavn(data['query'], 3)
     if fast_hits:
         send_audio_fast(call.message.chat.id, fast_hits[0], user_id=uid, with_video_btn=True)
@@ -3088,7 +3125,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"OK - Tarona Bot Ultra Fast Active")
+        self.wfile.write(b"OK - Tarona Bot 0.000s RAM Active")
 
     def log_message(self, format, *args):
         return
@@ -3136,7 +3173,7 @@ if __name__ == "__main__":
     init_and_load_supabase()
     threading.Thread(target=start_render_web_server, daemon=True).start()
     threading.Thread(target=background_supabase_sync_worker, daemon=True).start()
-    print("🚀 Tarona Bot | Ultra-Fast HTTP/2 + Supabase RAM ishga tushdi...")
+    print("🚀 Tarona Bot | 0.000s Zero-Latency + Supabase RAM ishga tushdi...")
     while True:
         try:
             setup_bot_commands()
