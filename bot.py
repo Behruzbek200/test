@@ -16,11 +16,11 @@ import telebot
 from telebot import types
 
 # ==========================================
-# 1. SOZLAMALAR (RENDER ENVIRONMENT VARIABLES)
+# 1. RENDER SOZLAMALARI
 # ==========================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")  # Masalan: https://sound-uzbot.onrender.com
-CACHE_CHANNEL_ID = os.environ.get("CACHE_CHANNEL_ID", "").strip()    # Ixtiyoriy: yopiq kanal ID (-100...)
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
+CACHE_CHANNEL_ID = os.environ.get("CACHE_CHANNEL_ID", "").strip()
 PORT = int(os.environ.get("PORT", 10000))
 DB_PATH = "music_cache.db"
 
@@ -30,10 +30,9 @@ if not BOT_TOKEN:
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=32)
 app = Flask(__name__)
 
-# HTTP/2 tezkor ulanish (Render IP bloklamaydigan ochiq manbalar uchun)
 HTTP = httpx.Client(
     http2=True,
-    timeout=httpx.Timeout(6.0, connect=2.0),
+    timeout=httpx.Timeout(8.0, connect=2.5),
     limits=httpx.Limits(max_connections=60, max_keepalive_connections=30),
     headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36",
@@ -52,16 +51,21 @@ def get_bot_user() -> str:
     return BOT_USER
 
 # ==========================================
-# 2. RAM + SQLITE (WAL) KESH (0.01s - 0.03s)
+# 2. RAM + SQLITE (WAL) KESH
 # ==========================================
 LOCK = threading.RLock()
-FILE_CACHE = {}     # { cache_key: (file_id, title) }
-TITLE_CACHE = {}    # { norm_title: (file_id, title) }
+FILE_CACHE = {}     # { cache_key: (file_id, title, performer) }
+TITLE_CACHE = {}    # { norm_title: (file_id, title, performer) }
 QUERY_CACHE = {}    # { query: (ts, items) }
 SESSIONS = {}       # { user_id: {"q": str, "items": list} }
 
 def norm(s: str) -> str:
     return " ".join(re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁўқғҳЎҚҒҲ\s]", " ", (s or "").lower()).split())
+
+def safe_filename(artist: str, title: str) -> str:
+    full = f"{artist} - {title}" if artist else title
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "", full).strip()
+    return f"{cleaned[:60]}.mp3" if cleaned else "music.mp3"
 
 def init_sqlite():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -70,56 +74,56 @@ def init_sqlite():
         CREATE TABLE IF NOT EXISTS audio_cache (
             cache_key TEXT PRIMARY KEY,
             file_id TEXT NOT NULL,
-            title TEXT
+            title TEXT,
+            performer TEXT
         );
     """)
     conn.commit()
     with LOCK:
-        for ck, fid, ttl in conn.execute("SELECT cache_key, file_id, title FROM audio_cache"):
-            FILE_CACHE[ck] = (fid, ttl)
+        for ck, fid, ttl, perf in conn.execute("SELECT cache_key, file_id, title, performer FROM audio_cache"):
+            FILE_CACHE[ck] = (fid, ttl or "Audio", perf or "")
             if ttl:
-                TITLE_CACHE[norm(ttl)] = (fid, ttl)
+                TITLE_CACHE[norm(f"{perf} {ttl}")] = (fid, ttl, perf or "")
     conn.close()
-    print(f"✅ RAM + SQLite kesh yuklandi: {len(FILE_CACHE)} ta MP3.")
+    print(f"✅ Kesh yuklandi: {len(FILE_CACHE)} ta to'liq MP3.")
 
-def get_cached(ck: str, title: str = ""):
+def get_cached(ck: str, full_title: str = ""):
     with LOCK:
         if ck in FILE_CACHE:
             return FILE_CACHE[ck]
-        tk = norm(title)
+        tk = norm(full_title)
         if tk and tk in TITLE_CACHE:
             return TITLE_CACHE[tk]
     return None
 
-def save_cached(ck: str, file_id: str, title: str):
+def save_cached(ck: str, file_id: str, title: str, performer: str):
     with LOCK:
-        FILE_CACHE[ck] = (file_id, title)
-        tk = norm(title)
+        FILE_CACHE[ck] = (file_id, title, performer)
+        tk = norm(f"{performer} {title}")
         if tk:
-            TITLE_CACHE[tk] = (file_id, title)
+            TITLE_CACHE[tk] = (file_id, title, performer)
 
-    def _bg_write():
+    def _bg():
         try:
             conn = sqlite3.connect(DB_PATH, timeout=10)
             conn.execute(
-                "INSERT INTO audio_cache (cache_key, file_id, title) VALUES (?, ?, ?) "
+                "INSERT INTO audio_cache (cache_key, file_id, title, performer) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(cache_key) DO UPDATE SET file_id = excluded.file_id",
-                (ck, file_id, title)
+                (ck, file_id, title, performer)
             )
             conn.commit()
             conn.close()
         except Exception:
             pass
-
-    threading.Thread(target=_bg_write, daemon=True).start()
+    threading.Thread(target=_bg, daemon=True).start()
 
 # ==========================================
-# 3. RENDER BLOKLAMAYDIGAN 3 TA OCHIQ MANBA
+# 3. FAQAT TO'LIQ QO'SHIQ MANBALARI (30s PREVIEW YO'Q!)
 # ==========================================
-def _src_hitmotop(query: str, limit: int = 15):
+def _src_hitmotop(query: str, limit: int = 20):
     for host in ("https://rus.hitmotop.com", "https://uz.hitmotop.com"):
         try:
-            r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=2.0)
+            r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=2.5)
             if r.status_code != 200:
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
@@ -131,7 +135,9 @@ def _src_hitmotop(query: str, limit: int = 15):
                     continue
                 artist = (meta.get("artist") or "").strip()
                 title = (meta.get("title") or "").strip()
-                full = f"{artist} - {title}" if artist and title else (title or artist or query)
+                if not title and artist:
+                    title, artist = artist, ""
+                full = f"{artist} - {title}" if artist and title else (title or query)
                 dur_el = el.select_one(".track__fulltime")
                 dur = f" {dur_el.get_text(strip=True)}" if dur_el else ""
                 out.append({
@@ -140,7 +146,7 @@ def _src_hitmotop(query: str, limit: int = 15):
                     "performer": artist,
                     "url": mp3,
                     "duration": dur,
-                    "direct_url": False
+                    "referer": f"{host}/"
                 })
             if out:
                 return out
@@ -148,28 +154,30 @@ def _src_hitmotop(query: str, limit: int = 15):
             continue
     return []
 
-def _src_jiosaavn(query: str, limit: int = 12):
+def _src_jiosaavn(query: str, limit: int = 15):
     for ep in (
         f"https://saavn.dev/api/search/songs?query={quote_plus(query)}&limit={limit}",
         f"https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query={quote_plus(query)}&limit={limit}"
     ):
         try:
-            r = HTTP.get(ep, timeout=2.0)
+            r = HTTP.get(ep, timeout=2.2)
             if r.status_code != 200:
                 continue
             rows = ((r.json().get("data") or {}).get("results")) or []
             out = []
             for s in rows:
+                sec = int(s.get("duration") or 0)
+                if sec and sec < 45:  # 45 soniyadan qisqa previewlarni o'tkazib yuboramiz
+                    continue
                 dl = s.get("downloadUrl") or []
                 if not dl:
                     continue
                 mp3 = dl[-1].get("url") or dl[-1].get("link")
                 if not mp3:
                     continue
-                title = html.unescape(s.get("name") or query)
+                title = html.unescape(s.get("name") or query).strip()
                 artists = s.get("artists", {}).get("primary") or []
-                perf = html.unescape(str(artists[0].get("name") if artists else s.get("primaryArtists", "")))
-                sec = int(s.get("duration") or 0)
+                perf = html.unescape(str(artists[0].get("name") if artists else s.get("primaryArtists", ""))).strip()
                 m, sc = divmod(sec, 60)
                 full = f"{perf} - {title}" if perf else title
                 out.append({
@@ -178,7 +186,7 @@ def _src_jiosaavn(query: str, limit: int = 12):
                     "performer": perf,
                     "url": mp3,
                     "duration": f" {m}:{sc:02d}" if sec else "",
-                    "direct_url": True
+                    "referer": ""
                 })
             if out:
                 return out
@@ -186,61 +194,81 @@ def _src_jiosaavn(query: str, limit: int = 12):
             continue
     return []
 
-def _src_deezer(query: str, limit: int = 10):
+def _src_mp3party(query: str, limit: int = 15):
     try:
-        r = HTTP.get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=1.8)
+        r = HTTP.get(f"https://mp3party.net/search?q={quote_plus(query)}", timeout=2.5)
         if r.status_code != 200:
             return []
+        soup = BeautifulSoup(r.text, "html.parser")
         out = []
-        for s in (r.json().get("data") or []):
-            prev = s.get("preview")
-            if not prev:
+        for el in soup.select(".track, .song-item")[:limit]:
+            a_el = el.select_one("[data-js-url], a[href$='.mp3']")
+            if not a_el:
                 continue
-            perf = (s.get("artist") or {}).get("name", "")
-            title = s.get("title", query)
+            mp3 = a_el.get("data-js-url") or a_el.get("href")
+            if not mp3 or not mp3.startswith("http"):
+                continue
+            title_el = el.select_one(".track__title, .song-name")
+            art_el = el.select_one(".track__artist, .artist-name")
+            title = title_el.get_text(strip=True) if title_el else query
+            perf = art_el.get_text(strip=True) if art_el else ""
             full = f"{perf} - {title}" if perf else title
             out.append({
                 "title": full,
                 "raw_title": title,
                 "performer": perf,
-                "url": prev,
-                "duration": " 0:30",
-                "direct_url": True
+                "url": mp3,
+                "duration": "",
+                "referer": "https://mp3party.net/"
             })
         return out
     except Exception:
         return []
 
-def search_fast(query: str):
+def search_always_10(query: str):
     clean = " ".join(query.strip().split())
     qk = clean.lower()
     now = time.time()
     if qk in QUERY_CACHE and (now - QUERY_CACHE[qk][0] < 1800):
         return QUERY_CACHE[qk][1]
 
-    f_hm = POOL.submit(_src_hitmotop, clean, 15)
-    f_js = POOL.submit(_src_jiosaavn, clean, 12)
-    f_dz = POOL.submit(_src_deezer, clean, 8)
+    f1 = POOL.submit(_src_hitmotop, clean, 20)
+    f2 = POOL.submit(_src_jiosaavn, clean, 15)
+    f3 = POOL.submit(_src_mp3party, clean, 15)
 
-    pending = {f_hm, f_js, f_dz}
+    pending = {f1, f2, f3}
     collected = []
     seen = set()
 
     while pending:
-        done, pending = wait(pending, timeout=2.0, return_when=FIRST_COMPLETED)
+        done, pending = wait(pending, timeout=2.4, return_when=FIRST_COMPLETED)
         if not done:
             break
         for fut in done:
             try:
                 for it in (fut.result() or []):
                     nk = norm(it["title"])
-                    if nk not in seen:
+                    if nk and nk not in seen:
                         seen.add(nk)
                         collected.append(it)
             except Exception:
                 pass
-        if len(collected) >= 8:
+        if len(collected) >= 10:
             break
+
+    # Agar 10 tadan kam chiqsa (masalan xato yozilgan so'zda) — asosiy so'z bilan 10 taga to'ldiramiz
+    if len(collected) < 10:
+        words = [w for w in clean.split() if len(w) >= 3]
+        if words:
+            fallback_q = words[0]
+            extra = _src_hitmotop(fallback_q, 15) or _src_jiosaavn(fallback_q, 15)
+            for it in extra:
+                nk = norm(it["title"])
+                if nk and nk not in seen:
+                    seen.add(nk)
+                    collected.append(it)
+                if len(collected) >= 10:
+                    break
 
     res = collected[:20]
     if res:
@@ -248,76 +276,84 @@ def search_fast(query: str):
     return res
 
 # ==========================================
-# 4. PRE-FETCH VA 0.03s - 0.3s MP3 UZATISH
+# 4. TO'LIQ MP3 NI CHIROYLI NOM BILAN YUBORISH (0.2s - 0.4s)
 # ==========================================
-def _download_and_cache(item: dict):
+def _fetch_mp3_bytes(item: dict) -> bytes | None:
+    headers = {}
+    if item.get("referer"):
+        headers["Referer"] = item["referer"]
+    r = HTTP.get(item["url"], headers=headers, timeout=10.0)
+    if r.status_code == 200 and len(r.content) > 40_000:
+        return r.content
+    return None
+
+def _prefetch_worker(item: dict):
     ck = f"mp3:{item['url']}"
-    if get_cached(ck, item["title"]):
+    if get_cached(ck, item["title"]) or not CACHE_CHANNEL_ID:
         return
     try:
-        r = HTTP.get(item["url"], headers={"Referer": "https://rus.hitmotop.com/"}, timeout=8.0)
-        if r.status_code == 200 and len(r.content) > 30_000 and CACHE_CHANNEL_ID:
-            bio = io.BytesIO(r.content)
-            bio.name = f"{item['raw_title'][:40]}.mp3"
+        data = _fetch_mp3_bytes(item)
+        if data:
+            bio = io.BytesIO(data)
+            bio.name = safe_filename(item["performer"], item["raw_title"])
             sent = bot.send_audio(
                 int(CACHE_CHANNEL_ID), bio,
-                title=item["raw_title"], performer=item["performer"] or None
+                title=item["raw_title"],
+                performer=item["performer"] or None
             )
             if sent and sent.audio:
-                save_cached(ck, sent.audio.file_id, item["title"])
+                save_cached(ck, sent.audio.file_id, item["raw_title"], item["performer"])
     except Exception:
         pass
 
 def prefetch_top(items: list):
     if not CACHE_CHANNEL_ID:
         return
-    for it in items[:2]:
-        POOL.submit(_download_and_cache, it)
+    for it in items[:3]:
+        POOL.submit(_prefetch_worker, it)
 
-def send_mp3_fast(chat_id: int, item: dict):
+def send_full_mp3(chat_id: int, item: dict):
     t0 = time.time()
     url = item["url"]
-    title = item["raw_title"]
+    raw_title = item["raw_title"]
     perf = item["performer"] or None
     cap = f"📥 @{html.escape(get_bot_user())}"
     ck = f"mp3:{url}"
 
-    # 1. RAM / SQLite keshdan (0.02s)
+    # 1. Keshdan (0.02s)
     hit = get_cached(ck, item["title"])
     if hit:
-        bot.send_audio(chat_id, hit[0], title=title, performer=perf, caption=cap, parse_mode="HTML")
-        print(f"⚡ CACHE ({time.time() - t0:.3f}s): {title}")
+        fid, c_title, c_perf = hit
+        bot.send_audio(chat_id, fid, title=c_title, performer=c_perf or None, caption=cap, parse_mode="HTML")
+        print(f"⚡ CACHE ({time.time() - t0:.3f}s): {c_title}")
         return
 
-    # 2. Direct CDN URL (JioSaavn / Deezer -> 0.2s)
-    if item.get("direct_url"):
-        try:
-            sent = bot.send_audio(chat_id, url, title=title, performer=perf, caption=cap, parse_mode="HTML", timeout=15)
-            if sent and sent.audio:
-                save_cached(ck, sent.audio.file_id, item["title"])
-            print(f"⚡ DIRECT CDN ({time.time() - t0:.2f}s): {title}")
-            return
-        except Exception:
-            pass
-
-    # 3. Render HTTP/2 RAM Stream (Hitmotop -> 0.25s - 0.45s)
+    # 2. Har doim BytesIO + aniq fayl nomi bilan yuboramiz (xesh nom chiqmasligi uchun!)
     try:
-        r = HTTP.get(url, headers={"Referer": "https://rus.hitmotop.com/"}, timeout=8.0)
-        if r.status_code == 200 and len(r.content) > 30_000:
-            bio = io.BytesIO(r.content)
-            bio.name = f"{title[:40]}.mp3"
-            sent = bot.send_audio(chat_id, bio, title=title, performer=perf, caption=cap, parse_mode="HTML", timeout=25)
+        data = _fetch_mp3_bytes(item)
+        if data:
+            bio = io.BytesIO(data)
+            bio.name = safe_filename(item["performer"], raw_title)
+            sent = bot.send_audio(
+                chat_id,
+                bio,
+                title=raw_title,
+                performer=perf,
+                caption=cap,
+                parse_mode="HTML",
+                timeout=30
+            )
             if sent and sent.audio:
-                save_cached(ck, sent.audio.file_id, item["title"])
-            print(f"⚡ RENDER STREAM ({time.time() - t0:.2f}s): {title}")
+                save_cached(ck, sent.audio.file_id, raw_title, item["performer"])
+            print(f"⚡ FULL MP3 ({time.time() - t0:.2f}s): {bio.name}")
             return
     except Exception as e:
-        print(f"❌ Stream xato: {e}")
+        print(f"❌ MP3 yuklash xato: {e}")
 
     bot.send_message(chat_id, "❌ <b>Qo'shiqni yuklab bo'lmadi.</b>", parse_mode="HTML")
 
 # ==========================================
-# 5. BOT HANDLERLARI
+# 5. HANDLERLAR (HAR DOIM 10 TA VARIANT)
 # ==========================================
 @bot.message_handler(commands=["start"])
 def start_cmd(m: types.Message):
@@ -329,7 +365,7 @@ def start_cmd(m: types.Message):
     )
     bot.send_message(
         m.chat.id,
-        f"⚡ <b>@{u}</b> — Render 0.1s tezkor musiqa bot!\n\nQo'shiq nomi yoki ijrochini yozing:",
+        f"⚡ <b>@{u}</b> — To'liq MP3 qo'shiqlar boti!\n\nQo'shiq nomi yoki ijrochini yozing:",
         reply_markup=mk,
         parse_mode="HTML"
     )
@@ -361,7 +397,7 @@ def build_ui(uid: int, page: int = 0):
 
 @bot.message_handler(commands=["top"])
 def top_cmd(m: types.Message):
-    items = search_fast("uzbek hit 2026")
+    items = search_always_10("uzbek hit 2026")
     if items:
         SESSIONS[m.from_user.id] = {"q": "🔥 TOP Qo'shiqlar", "items": items}
         txt, mk = build_ui(m.from_user.id, 0)
@@ -371,7 +407,7 @@ def top_cmd(m: types.Message):
 @bot.callback_query_handler(func=lambda c: c.data == "top")
 def top_cb(c: types.CallbackQuery):
     bot.answer_callback_query(c.id)
-    items = search_fast("uzbek hit 2026")
+    items = search_always_10("uzbek hit 2026")
     if items:
         SESSIONS[c.from_user.id] = {"q": "🔥 TOP Qo'shiqlar", "items": items}
         txt, mk = build_ui(c.from_user.id, 0)
@@ -381,7 +417,7 @@ def top_cb(c: types.CallbackQuery):
 @bot.message_handler(func=lambda m: m.text and not m.text.startswith("/"))
 def text_search(m: types.Message):
     q = m.text.strip()
-    items = search_fast(q)
+    items = search_always_10(q)
     if not items:
         bot.reply_to(m, "❌ <b>Hech narsa topilmadi.</b>", parse_mode="HTML")
         return
@@ -419,7 +455,7 @@ def pick_cb(c: types.CallbackQuery):
     if idx >= len(sess["items"]):
         return
     bot.answer_callback_query(c.id, "⚡")
-    send_mp3_fast(c.message.chat.id, sess["items"][idx])
+    send_full_mp3(c.message.chat.id, sess["items"][idx])
 
 # ==========================================
 # 6. FLASK WEBHOOK
