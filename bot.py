@@ -1,11 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-TARONA BOT v3.1 — Render Free uchun optimallashtirilgan global musiqa / video yuklovchi bot.
-- curl_cffi (Chrome brauzer emulyatsiyasi) bilan bloklanmaydigan qidiruv va yuklash
-- O'zbekiston + Rossiya + Turkiya + Qozog'iston + AQSH + Jahon manbalari
-- Keshdagi (file_id) qo'shiqlar ~0.1s da yuboriladi
-- Yangi qo'shiq: parallel poyga (Direct MP3 -> SoundCloud -> YouTube/Piped)
-- Inline rejim: Telegram audioni bevosita shu servisdan (/a/...) oladi
+TARONA BOT v3.3 — 9 ta MP3 bazasi + O'zbekcha aqlli imlo + 1.5s qidiruv + 0.1s kesh yuklash.
 """
 import os
 import re
@@ -73,14 +68,13 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 SUPER_ADMIN_ID = int(os.environ.get("SUPER_ADMIN_ID", "0").strip() or 0)
 PORT = int(os.environ.get("PORT", "10000"))
 
-# Ixtiyoriy proksilar (bo'lmasa curl_cffi proksisiz ishlaydi)
 PROXY_URL = (os.environ.get("PROXY_URL") or os.environ.get("DEFAULT_PROXY") or "").strip() or None
 PROXY_UZ = os.environ.get("PROXY_UZ", "").strip() or PROXY_URL
 PROXY_US = os.environ.get("PROXY_US", "").strip() or PROXY_URL
 PROXY_EU = os.environ.get("PROXY_EU", "").strip() or PROXY_URL
 PROXY_ALL = os.environ.get("PROXY_ALL", "0") == "1"
 
-PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 COBALT_API_URL = os.environ.get("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.environ.get("COBALT_API_KEY", "").strip()
 YT_CLIENTS = [c.strip() for c in os.environ.get("YT_CLIENTS", "").split(",") if c.strip()]
@@ -88,7 +82,7 @@ PIPED_LIST = [p.strip().rstrip("/") for p in os.environ.get(
     "PIPED_INSTANCES",
     "https://pipedapi.kavin.rocks,https://pipedapi.adminforge.de,https://api.piped.private.coffee"
 ).split(",") if p.strip()]
-FILE_CACHE_MAX = int(os.environ.get("FILE_CACHE_MB", "120")) * 1024 * 1024
+FILE_CACHE_MAX = int(os.environ.get("FILE_CACHE_MB", "150")) * 1024 * 1024
 MAX_TG_BYTES = 49 * 1024 * 1024
 
 if not BOT_TOKEN:
@@ -133,7 +127,7 @@ class BotExc(telebot.ExceptionHandler):
         return True
 
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=40, exception_handler=BotExc())
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=45, exception_handler=BotExc())
 
 UZ_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
@@ -145,8 +139,8 @@ CFFI_PROFILES = ("chrome124", "chrome120", "chrome116", "safari17_0")
 HTTP = httpx.Client(
     http2=False,
     proxy=PROXY_URL if PROXY_ALL else None,
-    timeout=httpx.Timeout(10.0, connect=4.0),
-    limits=httpx.Limits(max_connections=120, max_keepalive_connections=60, keepalive_expiry=60.0),
+    timeout=httpx.Timeout(8.0, connect=3.0),
+    limits=httpx.Limits(max_connections=150, max_keepalive_connections=80, keepalive_expiry=60.0),
     follow_redirects=True,
     headers=UZ_HEADERS
 )
@@ -154,7 +148,7 @@ HTTP = httpx.Client(
 
 def get_proxy_for_url(target: str):
     tl = (target or "").lower()
-    if any(x in tl for x in ("hitmotop", "sefon", "mp3party", "zaycev", "drivemusic")):
+    if any(x in tl for x in ("hitmotop", "sefon", "mp3party", "zaycev", "drivemusic", "muzmo", "vmuzike")):
         return PROXY_UZ
     if any(x in tl for x in ("youtube", "youtu.be", "instagram", "tiktok", "facebook", "fb.watch", "threads", "snapchat", "pinterest", "pin.it", "likee")):
         pool_px = [p for p in (PROXY_US, PROXY_EU) if p]
@@ -162,8 +156,7 @@ def get_proxy_for_url(target: str):
     return PROXY_URL if PROXY_ALL else None
 
 
-def smart_get(url: str, params=None, headers=None, timeout: float = 4.0):
-    """Avval curl_cffi (Chrome emulyatsiyasi) orqali so'rov yuboradi, yiqilsa httpx ga o'tadi."""
+def smart_get(url: str, params=None, headers=None, timeout: float = 2.6):
     px = get_proxy_for_url(url)
     hdrs = dict(UZ_HEADERS)
     if headers:
@@ -173,13 +166,8 @@ def smart_get(url: str, params=None, headers=None, timeout: float = 4.0):
         for prof in (random.choice(CFFI_PROFILES), "chrome120"):
             try:
                 r = cffi_requests.get(
-                    url,
-                    params=params,
-                    headers=hdrs,
-                    proxies=proxies,
-                    impersonate=prof,
-                    timeout=timeout,
-                    allow_redirects=True
+                    url, params=params, headers=hdrs, proxies=proxies,
+                    impersonate=prof, timeout=timeout, allow_redirects=True
                 )
                 if r.status_code == 200:
                     return r
@@ -194,8 +182,7 @@ def smart_get(url: str, params=None, headers=None, timeout: float = 4.0):
         return None
 
 
-def smart_post(url: str, data=None, json_body=None, headers=None, timeout: float = 8.0):
-    """curl_cffi orqali POST so'rov (TikWM / Cobalt uchun), yiqilsa httpx ga o'tadi."""
+def smart_post(url: str, data=None, json_body=None, headers=None, timeout: float = 7.0):
     px = get_proxy_for_url(url)
     hdrs = dict(UZ_HEADERS)
     if headers:
@@ -204,14 +191,8 @@ def smart_post(url: str, data=None, json_body=None, headers=None, timeout: float
         try:
             proxies = {"http": px, "https": px} if px else None
             r = cffi_requests.post(
-                url,
-                data=data,
-                json=json_body,
-                headers=hdrs,
-                proxies=proxies,
-                impersonate="chrome124",
-                timeout=timeout,
-                allow_redirects=True
+                url, data=data, json=json_body, headers=hdrs, proxies=proxies,
+                impersonate="chrome124", timeout=timeout, allow_redirects=True
             )
             if r.status_code == 200:
                 return r
@@ -226,16 +207,16 @@ def smart_post(url: str, data=None, json_body=None, headers=None, timeout: float
         return None
 
 
-FAST_POOL = ThreadPoolExecutor(max_workers=40)
-STAGE_POOL = ThreadPoolExecutor(max_workers=30)
-DL_POOL = ThreadPoolExecutor(max_workers=20)
-JOB_POOL = ThreadPoolExecutor(max_workers=30)
+FAST_POOL = ThreadPoolExecutor(max_workers=65)
+STAGE_POOL = ThreadPoolExecutor(max_workers=35)
+DL_POOL = ThreadPoolExecutor(max_workers=25)
+JOB_POOL = ThreadPoolExecutor(max_workers=35)
 YT_SEM = threading.Semaphore(3)
-HTTP_DL_SEM = threading.Semaphore(10)
+HTTP_DL_SEM = threading.Semaphore(14)
 
 MAX_MEDIA_CACHE = 60_000
 MAX_SESSION_CACHE = 20_000
-QUERY_CACHE_TTL = 1800
+QUERY_CACHE_TTL = 3600
 TOP_CACHE_TTL = 3600
 
 MEM_LOCK = threading.RLock()
@@ -475,7 +456,7 @@ LANG_TEXTS = {
             "🎙 <b>Shazam Recognition:</b>\n"
             "Send a voice note, audio, or video to identify and download the MP3.\n\n"
             "⚡ <b>Inline Mode:</b> Type <code>@{bot_user} song name</code> in any chat!\n"
-            "🔥 /top — World TOP & 5 countries | ❤️ /fav — Favorites | 🌐 /lang — Language"
+            "⚡ /top — World TOP & 5 countries | ❤️ /fav — Favorites | 🌐 /lang — Language"
         ),
         "inline_try_btn": "🔎 Search in any chat",
         "add_group": "ADD TO GROUP ➕",
@@ -531,7 +512,7 @@ def lang_keyboard():
 
 
 # ==========================================
-# 3. SUPABASE POSTGRESQL + RAM SINXRONIZATSIYA + USTUN MIGRATSIYASI
+# 3. SUPABASE POSTGRESQL + RAM SINXRONIZATSIYA
 # ==========================================
 DB_POOL = None
 
@@ -677,7 +658,6 @@ def init_and_load_supabase():
                     subscribed_at TEXT
                 );
             """)
-            # Eski Supabase jadvallardagi yetishmayotgan ustunlarni avtomatik qo'shish (column does not exist xatosini bartaraf etadi)
             col_migrations = [
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_type TEXT DEFAULT 'private'",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT DEFAULT ''",
@@ -892,7 +872,7 @@ def cleanup_worker():
 
 
 # ==========================================
-# 4. AQLLI MOSLASH (lotin/kirill, imlo xatolari) VA GLOBAL QIDIRUV
+# 4. O'ZBEKCHA AQLLI IMLO TUZATGICH VA 9 TA BAZALI GLOBAL QIDIRUV
 # ==========================================
 CYR = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "j", "з": "z", "и": "i",
@@ -933,12 +913,12 @@ def match_score(query: str, cand: str) -> float:
     qt, ct = qk.split(), ck.split()
     hit = 0
     for a in qt:
-        if (len(a) >= 3 and a in ck) or any(SequenceMatcher(None, a, c).ratio() >= 0.80 for c in ct):
+        if (len(a) >= 3 and a in ck) or any(SequenceMatcher(None, a, c).ratio() >= 0.78 for c in ct):
             hit += 1
     overlap = hit / len(qt)
     ratio = SequenceMatcher(None, qk, ck).ratio()
     sub = 1.0 if qk in ck else 0.0
-    return min(1.0, 0.6 * overlap + 0.25 * ratio + 0.15 * sub)
+    return min(1.0, 0.65 * overlap + 0.20 * ratio + 0.15 * sub)
 
 
 UZ_CYR_MAP = {
@@ -958,14 +938,38 @@ def _latin_to_cyrillic_uz(text: str) -> str:
     return "".join(UZ_CYR_MAP.get(ch, ch) for ch in s)
 
 
+UZ_SPELL_FIXES = [
+    (r"\btabibm\b", "tabibim"),
+    (r"\bsoginm\b", "sogindim"),
+    (r"\bsevam\b", "sevaman"),
+    (r"\byiglam\b", "yiglama"),
+    (r"\bmuhammad\s+ziyo\b", "muhammadziyo"),
+    (r"\bmuhamad\s*ziyo\b", "muhammadziyo"),
+    (r"\bjaloliddin\s+ahmadaliyev\b", "jaloliddin ahmadaliyev"),
+    (r"\bjalolidin\b", "jaloliddin"),
+    (r"\bshoxrux\b", "shohruhxon"),
+    (r"\bshohruh\b", "shohruhxon"),
+    (r"\bmister\s+qaha\b", "mr qaha"),
+    (r"\bortiq\s+otajonov\b", "ortiq otajonov"),
+]
+
+
+def _fix_uz_spelling(q: str) -> str:
+    s = q.lower().strip()
+    for pat, rep in UZ_SPELL_FIXES:
+        s = re.sub(pat, rep, s)
+    s = re.sub(r"([bdfgklmnpqrstvxyz])m\b", r"\1im", s)
+    return " ".join(s.split())
+
+
 def _resolve_lyrics_to_song_titles(query: str):
     if len(query.split()) < 3:
         return []
     found = []
     try:
-        r = smart_get("https://lrclib.net/api/search", params={"q": query}, timeout=2.5)
+        r = smart_get("https://lrclib.net/api/search", params={"q": query}, timeout=1.6)
         if r and r.status_code == 200:
-            for item in (r.json() or [])[:3]:
+            for item in (r.json() or [])[:2]:
                 tn = (item.get("trackName") or "").strip()
                 an = (item.get("artistName") or "").strip()
                 if tn:
@@ -974,22 +978,6 @@ def _resolve_lyrics_to_song_titles(query: str):
                         found.append(full)
     except Exception:
         pass
-    if not found:
-        try:
-            r2 = smart_get("https://genius.com/api/search/multi", params={"q": query}, timeout=2.5)
-            if r2 and r2.status_code == 200:
-                for sec in ((r2.json().get("response") or {}).get("sections") or []):
-                    if sec.get("type") in ("song", "lyric"):
-                        for hit in (sec.get("hits") or [])[:2]:
-                            res = hit.get("result") or {}
-                            tn = (res.get("title") or "").strip()
-                            an = ((res.get("primary_artist") or {}).get("name") or "").strip()
-                            if tn:
-                                full = f"{an} - {tn}" if an else tn
-                                if full not in found:
-                                    found.append(full)
-        except Exception:
-            pass
     return found[:2]
 
 
@@ -997,17 +985,20 @@ def _build_query_variants(query: str):
     q = " ".join(query.strip().split())
     ql = q.lower()
     variants = [q]
+    fixed = _fix_uz_spelling(ql)
+    if fixed != ql and fixed not in variants:
+        variants.append(fixed)
     if re.search(r"[а-яёўқғҳ]", ql):
         lat = translit_lat(ql)
-        if lat != ql:
+        if lat not in variants:
             variants.append(lat)
     else:
-        fixed = re.sub(r"\bmuhamad", "muhammad", ql)
-        if fixed != ql:
-            variants.append(fixed)
         cyr = _latin_to_cyrillic_uz(fixed)
-        if cyr != fixed:
+        if cyr != fixed and cyr not in variants:
             variants.append(cyr)
+        cyr_ru = cyr.replace("қ", "к").replace("ғ", "г").replace("ҳ", "х").replace("ў", "у")
+        if cyr_ru != cyr and cyr_ru not in variants:
+            variants.append(cyr_ru)
     if len(q.split()) >= 3:
         for lt in _resolve_lyrics_to_song_titles(q):
             if lt.lower() not in [v.lower() for v in variants]:
@@ -1033,10 +1024,6 @@ def yt_video_id(u: str):
     return m.group(1) if m else None
 
 
-def need_proxy(target: str) -> bool:
-    return bool(get_proxy_for_url(target))
-
-
 class _CookieCopy:
     def __enter__(self):
         self.p = None
@@ -1055,7 +1042,7 @@ class _CookieCopy:
 def ydl_common(target: str, cookie_path=None) -> dict:
     o = {
         "quiet": True, "no_warnings": True, "noprogress": True, "cachedir": False,
-        "socket_timeout": 12, "retries": 2, "fragment_retries": 2, "extractor_retries": 2,
+        "socket_timeout": 10, "retries": 2, "fragment_retries": 2, "extractor_retries": 2,
         "geo_bypass": True, "ffmpeg_location": FFMPEG_BIN, "http_headers": UZ_HEADERS,
     }
     px = get_proxy_for_url(target)
@@ -1157,7 +1144,7 @@ def ytdlp_fetch(url: str, mode: str = "audio", min_dur: int = 0):
     return res
 
 
-# ---------- Global Qidiruv Manbalari (UZ + RU + TR + KZ + US + World) ----------
+# ---------- Global Qidiruv Manbalari (9 ta MDH/UZ MP3 sayti + Global API) ----------
 HITMOTOP_HOSTS = ["https://uz.hitmotop.com", "https://rus.hitmotop.com", "https://eu.hitmotop.com"]
 
 
@@ -1170,7 +1157,7 @@ def _mk_item(mp3, full, title, artist, dur_sec, dur_raw, referer, source="direct
 
 def _src_hitmotop_host(host: str, query: str, limit: int = 25):
     try:
-        r = smart_get(f"{host}/search?q={quote_plus(query)}", headers={"Referer": f"{host}/"}, timeout=3.8)
+        r = smart_get(f"{host}/search?q={quote_plus(query)}", headers={"Referer": f"{host}/"}, timeout=2.5)
         if not r or r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -1193,9 +1180,9 @@ def _src_hitmotop_host(host: str, query: str, limit: int = 25):
         return []
 
 
-def _src_mp3party(query: str, limit: int = 18):
+def _src_mp3party(query: str, limit: int = 20):
     try:
-        r = smart_get(f"https://mp3party.net/search?q={quote_plus(query)}", headers={"Referer": "https://mp3party.net/"}, timeout=3.8)
+        r = smart_get(f"https://mp3party.net/search?q={quote_plus(query)}", headers={"Referer": "https://mp3party.net/"}, timeout=2.5)
         if not r or r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -1218,9 +1205,9 @@ def _src_mp3party(query: str, limit: int = 18):
         return []
 
 
-def _src_sefon(query: str, limit: int = 18):
+def _src_sefon(query: str, limit: int = 20):
     try:
-        r = smart_get(f"https://sefon.pro/search/{quote(query)}/", headers={"Referer": "https://sefon.pro/"}, timeout=3.8)
+        r = smart_get(f"https://sefon.pro/search/{quote(query)}/", headers={"Referer": "https://sefon.pro/"}, timeout=2.5)
         if not r or r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
@@ -1243,10 +1230,122 @@ def _src_sefon(query: str, limit: int = 18):
         return []
 
 
-def _src_audius(query: str, limit: int = 12):
+def _src_drivemusic(query: str, limit: int = 18):
+    try:
+        r = smart_get(f"https://drivemusic.club/?do=search&subaction=search&story={quote_plus(query)}",
+                      headers={"Referer": "https://drivemusic.club/"}, timeout=2.5)
+        if not r or r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for el in soup.select(".popular-play-item, .music-popular-wrapper .popular-play-item")[:limit]:
+            btn = el.select_one("[data-url]")
+            mp3 = btn.get("data-url") if btn else ""
+            if not mp3 or not mp3.startswith("http"):
+                continue
+            a_el = el.select_one(".popular-play-author")
+            t_el = el.select_one(".popular-play-name")
+            artist = a_el.get_text(strip=True) if a_el else ""
+            title = t_el.get_text(strip=True) if t_el else ""
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            d_el = el.select_one(".popular-download-number")
+            dur_raw = d_el.get_text(strip=True) if d_el else ""
+            out.append(_mk_item(mp3, full, title, artist, parse_dur_to_sec(dur_raw), dur_raw, "https://drivemusic.club/"))
+        return out
+    except Exception:
+        return []
+
+
+def _src_zaycev(query: str, limit: int = 18):
+    try:
+        r = smart_get(f"https://zaycev.net/search.html?query_search={quote_plus(query)}",
+                      headers={"Referer": "https://zaycev.net/"}, timeout=2.5)
+        if not r or r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for el in soup.select("[data-url]")[:limit]:
+            mp3 = el.get("data-url") or ""
+            if not mp3.startswith("http") or ".mp3" not in mp3.lower():
+                continue
+            a_el = el.select_one(".musicset-track__artist")
+            t_el = el.select_one(".musicset-track__track-name")
+            artist = a_el.get_text(strip=True) if a_el else ""
+            title = t_el.get_text(strip=True) if t_el else ""
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            d_el = el.select_one(".musicset-track__duration")
+            dur_raw = d_el.get_text(strip=True) if d_el else ""
+            out.append(_mk_item(mp3, full, title, artist, parse_dur_to_sec(dur_raw), dur_raw, "https://zaycev.net/"))
+        return out
+    except Exception:
+        return []
+
+
+def _src_muzmo(query: str, limit: int = 18):
+    try:
+        r = smart_get(f"https://muzmo.cc/search?q={quote_plus(query)}",
+                      headers={"Referer": "https://muzmo.cc/"}, timeout=2.5)
+        if not r or r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for el in soup.select(".block-track, .mz-track")[:limit]:
+            a_tag = el.select_one("a[href*='.mp3']")
+            mp3 = a_tag.get("href") if a_tag else ""
+            if not mp3:
+                continue
+            if mp3.startswith("/"):
+                mp3 = "https://muzmo.cc" + mp3
+            if not mp3.startswith("http"):
+                continue
+            txt = el.get_text(" ", strip=True)
+            if " - " in txt:
+                artist, title = [x.strip() for x in txt.split(" - ", 1)]
+                title = re.sub(r"\s+\d+:\d+.*$", "", title).strip()
+            else:
+                artist, title = "", re.sub(r"\s+\d+:\d+.*$", "", txt).strip()
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            out.append(_mk_item(mp3, full, title, artist, 0, "", "https://muzmo.cc/"))
+        return out
+    except Exception:
+        return []
+
+
+def _src_vmuzike(query: str, limit: int = 18):
+    try:
+        r = smart_get(f"https://vmuzike.net/search?q={quote_plus(query)}",
+                      headers={"Referer": "https://vmuzike.net/"}, timeout=2.5)
+        if not r or r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for el in soup.select("[data-mp3], [data-url]")[:limit]:
+            mp3 = el.get("data-mp3") or el.get("data-url") or ""
+            if not mp3.startswith("http"):
+                continue
+            a_el = el.select_one(".artist, .track-artist")
+            t_el = el.select_one(".title, .track-title, .name")
+            artist = a_el.get_text(strip=True) if a_el else ""
+            title = t_el.get_text(strip=True) if t_el else ""
+            if not title:
+                continue
+            full = f"{artist} - {title}" if artist else title
+            out.append(_mk_item(mp3, full, title, artist, 0, "", "https://vmuzike.net/"))
+        return out
+    except Exception:
+        return []
+
+
+def _src_audius(query: str, limit: int = 8):
     try:
         r = smart_get("https://discoveryprovider.audius.co/v1/tracks/search",
-                      params={"query": query, "app_name": "TaronaUzBot"}, timeout=3.5)
+                      params={"query": query, "app_name": "TaronaUzBot"}, timeout=2.0)
         if not r or r.status_code != 200:
             return []
         out = []
@@ -1254,11 +1353,11 @@ def _src_audius(query: str, limit: int = 12):
             tid, title = tr.get("id"), (tr.get("title") or "").strip()
             artist = ((tr.get("user") or {}).get("name") or "").strip()
             dur = int(tr.get("duration") or 0)
-            if not tid or not title or dur < 45:
+            if not tid or not title or dur < 45 or dur > 720:
                 continue
             full = f"{artist} - {title}" if artist else title
             mp3 = f"https://discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=TaronaUzBot"
-            out.append(_mk_item(mp3, full, title, artist, dur, "", "https://audius.co/"))
+            out.append(_mk_item(mp3, full, title, artist, dur, "", "https://audius.co/", source="audius"))
         return out
     except Exception:
         return []
@@ -1272,10 +1371,10 @@ def _meta_item(prefix, ident, title, artist, dur):
     }
 
 
-def _src_itunes(query: str, country: str = "UZ", limit: int = 12):
+def _src_itunes(query: str, country: str = "UZ", limit: int = 10):
     try:
         r = smart_get("https://itunes.apple.com/search",
-                      params={"term": query, "media": "music", "entity": "song", "country": country, "limit": limit}, timeout=3.2)
+                      params={"term": query, "media": "music", "entity": "song", "country": country, "limit": limit}, timeout=2.0)
         if not r or r.status_code != 200:
             return []
         out = []
@@ -1288,9 +1387,9 @@ def _src_itunes(query: str, country: str = "UZ", limit: int = 12):
         return []
 
 
-def _src_deezer(query: str, limit: int = 12):
+def _src_deezer(query: str, limit: int = 10):
     try:
-        r = smart_get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=3.2)
+        r = smart_get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=2.0)
         if not r or r.status_code != 200:
             return []
         out = []
@@ -1310,7 +1409,7 @@ def _src_soundcloud(query: str, limit: int = 10):
             url = e.get("url") or e.get("webpage_url") or ""
             title = (e.get("title") or "").strip()
             dur = int(e.get("duration") or 0)
-            if not url.startswith("http") or not title or (dur and dur < 60) or dur > 900:
+            if not url.startswith("http") or not title or (dur and dur < 60) or dur > 720:
                 continue
             artist = (e.get("uploader") or "").strip()
             full = title if (" - " in title or not artist or artist.lower() in title.lower()) else f"{artist} - {title}"
@@ -1324,13 +1423,13 @@ def _src_soundcloud(query: str, limit: int = 10):
         return []
 
 
-def _src_yt_flat(query: str, limit: int = 12):
+def _src_yt_flat(query: str, limit: int = 10):
     try:
         out = []
         for e in ytdlp_search_flat("ytsearch", query, limit):
             vid = e.get("url") or (f"https://www.youtube.com/watch?v={e['id']}" if e.get("id") else "")
             title, dur = (e.get("title") or "").strip(), int(e.get("duration") or 0)
-            if not vid or not title or dur > 900 or (dur and dur < 45):
+            if not vid or not title or dur > 720 or (dur and dur < 45):
                 continue
             out.append({
                 "id": vid, "title": title, "raw_title": title,
@@ -1343,7 +1442,7 @@ def _src_yt_flat(query: str, limit: int = 12):
         return []
 
 
-SRC_BONUS = {"direct": 25, "sc": 20, "yt": 10, "meta": 2}
+SRC_BONUS = {"direct": 38, "sc": 22, "yt": 14, "meta": 12, "audius": 4}
 
 
 def search_music(query: str):
@@ -1353,35 +1452,50 @@ def search_music(query: str):
     q_key = clean_q.lower()
     now = time.time()
     cq = QUERY_RESULT_CACHE.get(q_key)
-    if cq and (now - cq["ts"] < QUERY_CACHE_TTL) and len(cq["entries"]) >= 10:
+    if cq and (now - cq["ts"] < QUERY_CACHE_TTL) and len(cq["entries"]) >= 8:
         return cq["entries"]
 
     variants = _build_query_variants(clean_q)
+    jobs = []
+    for v in variants[:3]:
+        jobs.append((_src_hitmotop_host, (HITMOTOP_HOSTS[0], v, 25)))
+        jobs.append((_src_hitmotop_host, (HITMOTOP_HOSTS[1], v, 18)))
+        jobs.append((_src_mp3party, (v, 18)))
+        jobs.append((_src_sefon, (v, 18)))
+        jobs.append((_src_drivemusic, (v, 15)))
+        jobs.append((_src_zaycev, (v, 15)))
+        jobs.append((_src_muzmo, (v, 15)))
+        jobs.append((_src_vmuzike, (v, 15)))
+
     v0 = variants[0]
-    jobs = [
-        (_src_hitmotop_host, (HITMOTOP_HOSTS[0], v0, 25)),
-        (_src_hitmotop_host, (HITMOTOP_HOSTS[1], v0, 15)),
+    v_best = variants[1] if len(variants) > 1 else v0
+    jobs += [
         (_src_hitmotop_host, (HITMOTOP_HOSTS[2], v0, 15)),
-        (_src_mp3party, (v0, 18)), (_src_sefon, (v0, 18)),
-        (_src_soundcloud, (v0, 12)), (_src_audius, (v0, 12)),
-        (_src_itunes, (v0, "UZ", 10)), (_src_itunes, (v0, "US", 10)),
-        (_src_deezer, (v0, 12)), (_src_yt_flat, (v0, 12)),
+        (_src_itunes, (v_best, "UZ", 10)),
+        (_src_deezer, (v_best, 10)),
+        (_src_soundcloud, (v_best, 10)),
+        (_src_yt_flat, (v_best, 10)),
+        (_src_audius, (v0, 8)),
     ]
-    for v in variants[1:]:
-        jobs += [(_src_hitmotop_host, (HITMOTOP_HOSTS[0], v, 18)), (_src_sefon, (v, 12)),
-                 (_src_soundcloud, (v, 10)), (_src_yt_flat, (v, 10))]
 
     futs = [FAST_POOL.submit(f, *a) for f, a in jobs]
     pool_, t0 = [], time.time()
+    uz_direct_hits = 0
+
     try:
-        for fut in as_completed(futs, timeout=3.8):
+        for fut in as_completed(futs, timeout=2.0):
             try:
                 items = fut.result() or []
             except Exception:
                 items = []
             for it in items:
-                pool_.append((_score_relevance(it["title"], variants) + SRC_BONUS.get(it.get("source"), 0), it))
-            if time.time() - t0 >= 1.8 and len(pool_) >= 20:
+                rel = _score_relevance(it["title"], variants)
+                if rel < 35 and it.get("source") in ("audius", "meta"):
+                    continue
+                if it.get("source") == "direct" and rel >= 45:
+                    uz_direct_hits += 1
+                pool_.append((rel + SRC_BONUS.get(it.get("source"), 0), it))
+            if time.time() - t0 >= 1.2 and uz_direct_hits >= 14:
                 break
     except FutTimeout:
         pass
@@ -1401,46 +1515,52 @@ def search_music(query: str):
 
     final = _dedupe(pool_)
 
-    if len(final) < 10:
-        words = clean_q.split()
-        fb = " ".join(words[:2]) if len(words) > 2 else clean_q
-        extra = [FAST_POOL.submit(_src_soundcloud, fb, 12), FAST_POOL.submit(_src_yt_flat, f"{fb} music", 12),
-                 FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[0], fb, 15), FAST_POOL.submit(_src_deezer, fb, 15)]
-        for ef in extra:
-            try:
-                for it in (ef.result(timeout=3.2) or []):
-                    pool_.append((5 + SRC_BONUS.get(it.get("source"), 0), it))
-            except Exception:
-                continue
+    if len(final) < 5:
+        fb = variants[1] if len(variants) > 1 else clean_q
+        words = fb.split()
+        short_fb = " ".join(words[:2]) if len(words) > 2 else fb
+        extra = [
+            FAST_POOL.submit(_src_yt_flat, f"{fb} qo'shiq", 12),
+            FAST_POOL.submit(_src_soundcloud, fb, 12),
+            FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[0], short_fb, 15),
+            FAST_POOL.submit(_src_sefon, short_fb, 15),
+            FAST_POOL.submit(_src_drivemusic, short_fb, 15),
+        ]
+        try:
+            for ef in as_completed(extra, timeout=1.8):
+                try:
+                    for it in (ef.result() or []):
+                        rel = _score_relevance(it["title"], variants)
+                        if rel >= 30:
+                            pool_.append((rel + SRC_BONUS.get(it.get("source"), 0), it))
+                except Exception:
+                    continue
+        except FutTimeout:
+            pass
         final = _dedupe(pool_)
 
     if final:
-        _lru_set(QUERY_RESULT_CACHE, q_key, {"ts": now, "entries": final}, 800)
+        _lru_set(QUERY_RESULT_CACHE, q_key, {"ts": now, "entries": final}, 1200)
     return final
 
 
 # ==========================================
-# 5. YUKLASH MOTORI (curl_cffi + parallel poyga + zaxiralar + disk keshi)
+# 5. YUKLASH MOTORI (curl_cffi + parallel poyga + oldindan keshlash)
 # ==========================================
-def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, timeout: float = 16.0) -> bool:
+def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, timeout: float = 14.0) -> bool:
     px = get_proxy_for_url(url)
     hdrs = dict(UZ_HEADERS)
     if headers:
         hdrs.update(headers)
 
-    # 1-usul: curl_cffi (Chrome/Safari brauzer TLS imzosi — Hitmotop/Sefon/MP3Party blokini ochadi)
     if HAS_CFFI and cffi_requests:
         proxies = {"http": px, "https": px} if px else None
         for prof in (random.choice(CFFI_PROFILES), "chrome120"):
             try:
                 with HTTP_DL_SEM:
                     r = cffi_requests.get(
-                        url,
-                        headers=hdrs,
-                        proxies=proxies,
-                        impersonate=prof,
-                        timeout=timeout,
-                        allow_redirects=True
+                        url, headers=hdrs, proxies=proxies,
+                        impersonate=prof, timeout=timeout, allow_redirects=True
                     )
                     ctype = (r.headers.get("content-type") or "").lower()
                     if r.status_code in (200, 206) and "text/html" not in ctype and "json" not in ctype:
@@ -1453,12 +1573,11 @@ def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, ti
                 log(f"cffi_dl [{url[:45]}]: {str(e)[:70]}")
                 safe_remove(dest)
 
-    # 2-usul: httpx stream zaxira
     try:
         with HTTP_DL_SEM:
-            client = httpx.Client(proxy=px, timeout=httpx.Timeout(timeout, connect=6.0), follow_redirects=True, headers=hdrs) if (px and not PROXY_ALL) else HTTP
+            client = httpx.Client(proxy=px, timeout=httpx.Timeout(timeout, connect=5.0), follow_redirects=True, headers=hdrs) if (px and not PROXY_ALL) else HTTP
             try:
-                with client.stream("GET", url, headers=hdrs, timeout=httpx.Timeout(timeout, connect=6.0)) as r:
+                with client.stream("GET", url, headers=hdrs, timeout=httpx.Timeout(timeout, connect=5.0)) as r:
                     if r.status_code not in (200, 206):
                         return False
                     ctype = (r.headers.get("content-type") or "").lower()
@@ -1484,7 +1603,7 @@ def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, ti
         return False
 
 
-def race(funcs, pool, timeout: float = 18.0):
+def race(funcs, pool, timeout: float = 15.0):
     if not funcs:
         return None
     futs = [pool.submit(f) for f in funcs]
@@ -1534,7 +1653,7 @@ def dl_direct(item: dict):
             "Accept": "*/*",
             "Accept-Encoding": "identity"
         }
-        if http_download(u, dest, headers=headers, timeout=16.0):
+        if http_download(u, dest, headers=headers, timeout=14.0):
             return {
                 "path": dest,
                 "title": item.get("raw_title") or item["title"],
@@ -1547,16 +1666,26 @@ def dl_direct(item: dict):
 
 
 def find_direct_candidates(title: str, n: int = 3):
-    jobs = [(_src_hitmotop_host, (HITMOTOP_HOSTS[0], title, 8)), (_src_hitmotop_host, (HITMOTOP_HOSTS[1], title, 8)),
-            (_src_hitmotop_host, (HITMOTOP_HOSTS[2], title, 8)), (_src_mp3party, (title, 6)),
-            (_src_sefon, (title, 6)), (_src_audius, (title, 6))]
+    variants = _build_query_variants(title)
+    v0 = variants[0]
+    jobs = [
+        (_src_hitmotop_host, (HITMOTOP_HOSTS[0], v0, 8)),
+        (_src_hitmotop_host, (HITMOTOP_HOSTS[1], v0, 8)),
+        (_src_hitmotop_host, (HITMOTOP_HOSTS[2], v0, 8)),
+        (_src_mp3party, (v0, 6)),
+        (_src_sefon, (v0, 6)),
+        (_src_drivemusic, (v0, 6)),
+        (_src_zaycev, (v0, 6)),
+        (_src_muzmo, (v0, 6)),
+        (_src_vmuzike, (v0, 6)),
+    ]
     futs = [FAST_POOL.submit(f, *a) for f, a in jobs]
     pool_ = []
     try:
-        for fut in as_completed(futs, timeout=3.5):
+        for fut in as_completed(futs, timeout=2.5):
             for it in (fut.result() or []):
                 sc = match_score(title, it["title"])
-                if sc >= 0.45:
+                if sc >= 0.42:
                     pool_.append((sc, it))
     except FutTimeout:
         pass
@@ -1575,13 +1704,13 @@ def dl_via_direct_search(item: dict):
     cands = find_direct_candidates(item["title"], 3)
     if not cands:
         return None
-    return race([lambda c=c: dl_direct(c) for c in cands], DL_POOL, timeout=15.0)
+    return race([lambda c=c: dl_direct(c) for c in cands], DL_POOL, timeout=13.0)
 
 
 def piped_streams(video_id: str):
     for inst in PIPED_LIST:
         try:
-            r = smart_get(f"{inst}/streams/{video_id}", timeout=5.0)
+            r = smart_get(f"{inst}/streams/{video_id}", timeout=4.0)
             if r and r.status_code == 200:
                 d = r.json()
                 if d.get("audioStreams") or d.get("videoStreams"):
@@ -1601,7 +1730,7 @@ def dl_piped_audio(url: str):
                                 0 if (s.get("bitrate") or 0) <= 160000 else 1, -(s.get("bitrate") or 0)))
     for s in streams[:2]:
         dest = f"downloads/{secrets.token_hex(5)}.m4a"
-        if http_download(s["url"], dest, timeout=15.0):
+        if http_download(s["url"], dest, timeout=14.0):
             return {"path": dest, "title": d.get("title") or "Audio", "performer": d.get("uploader") or "",
                     "dur": int(d.get("duration") or 0), "ext": ".m4a", "src": "piped"}
     return None
@@ -1728,9 +1857,8 @@ def obtain_audio(item: dict):
     if src == "extract_url":
         return race([lambda: dl_any_url_audio(url)], STAGE_POOL, timeout=50.0)
 
-    # 1-bosqich: Direct MP3 + SoundCloud parallel poygada (biri bloklansa ikkinchisi darhol tortadi)
     stage_a = []
-    if src == "direct" and url.startswith("http"):
+    if src in ("direct", "audius") and url.startswith("http"):
         stage_a.append(lambda: dl_direct(item))
         stage_a.append(lambda: dl_via_sc_search(item))
     else:
@@ -1742,20 +1870,19 @@ def obtain_audio(item: dict):
         else:
             stage_a.append(lambda: dl_via_sc_search(item))
 
-    res = race(stage_a, STAGE_POOL, timeout=18.0)
+    res = race(stage_a, STAGE_POOL, timeout=15.0)
     if res:
         return res
 
-    # 2-bosqich: YouTube + zaxira qidiruvlar
     stage_b = [lambda: dl_via_youtube_search(item)]
-    if src == "direct":
+    if src in ("direct", "audius"):
         stage_b.append(lambda: dl_via_direct_search(item))
     if src != "sc":
         stage_b.append(lambda: dl_via_sc_search(item))
-    return race(stage_b, STAGE_POOL, timeout=25.0)
+    return race(stage_b, STAGE_POOL, timeout=22.0)
 
 
-# --- Disk keshi (LRU, baytlarda cheklangan) ---
+# --- Disk keshi (LRU) ---
 FILE_CACHE = OrderedDict()
 FILE_CACHE_LOCK = threading.Lock()
 FILE_LOCKS = {}
@@ -1824,9 +1951,8 @@ def prefetch_top_results(entries: list):
                 fetch_audio(it)
         except Exception:
             pass
-    for it in entries[:3]:
-        if it.get("source") == "direct":
-            STAGE_POOL.submit(_warm, it)
+    for it in entries[:5]:
+        STAGE_POOL.submit(_warm, it)
 
 
 def obtain_video(url: str):
@@ -2015,7 +2141,7 @@ def get_all_targets():
 
 
 # ==========================================
-# 7. MAJBURIY OBUNA (RAM + fonda yangilash)
+# 7. MAJBURIY OBUNA
 # ==========================================
 def get_channels_ram():
     with MEM_LOCK:
@@ -2494,10 +2620,10 @@ def submit_job(fn, *args, **kwargs):
 
 
 def safe_animate_percent(chat_id: int, msg_id: int, label: str, stop_event: threading.Event):
-    pct = 15
-    while not stop_event.wait(1.2):
+    pct = 25
+    while not stop_event.wait(1.0):
         if pct < 90:
-            pct = min(90, pct + 20)
+            pct = min(90, pct + 25)
             try:
                 bot.edit_message_text(f"<b>{label} {pct}%</b>", chat_id, msg_id, parse_mode="HTML")
             except Exception:
@@ -2510,8 +2636,10 @@ def _finish_100_and_delete(chat_id: int, msg_id: int, label: str, stop_ev: threa
         bot.delete_message(chat_id, msg_id)
     except Exception:
         pass
+
+
 # ==========================================
-# 11. MEDIA YUBORISH
+# 11. MEDIA YUBORISH (0.1s RAM/Disk kesh)
 # ==========================================
 def send_audio_fast(chat_id: int, item: dict, user_id: int = None, reply_to_id: int = None):
     uid = user_id or chat_id
@@ -2547,8 +2675,24 @@ def send_audio_fast(chat_id: int, item: dict, user_id: int = None, reply_to_id: 
         except Exception as e:
             log(f"cached send: {str(e)[:80]}")
 
+    disk_hit = cache_file_get(item_key(item))
+    if disk_hit and os.path.exists(disk_hit["path"]):
+        title = raw_title if raw_title and raw_title != "Audio MP3" else (disk_hit.get("title") or "Audio")
+        perf = performer or disk_hit.get("performer") or None
+        dur = dur_sec or int(disk_hit.get("dur") or 0) or None
+        try:
+            with open(disk_hit["path"], "rb") as f:
+                sent = bot.send_audio(chat_id, f, title=title[:100], performer=perf[:60] if perf else None, duration=dur,
+                                      caption=final_caption, reply_markup=buttons(full_title or title),
+                                      reply_to_message_id=reply_to_id, parse_mode="HTML", timeout=120)
+            if sent and sent.audio:
+                save_cached_media(cache_id, sent.audio.file_id, "audio", full_title or title)
+            return
+        except Exception:
+            pass
+
     label = t(uid, "loading")
-    wait_msg = bot.send_message(chat_id, f"<b>{label} 15%</b>", parse_mode="HTML")
+    wait_msg = bot.send_message(chat_id, f"<b>{label} 25%</b>", parse_mode="HTML")
     stop_ev = threading.Event()
     threading.Thread(target=safe_animate_percent, args=(chat_id, wait_msg.message_id, label, stop_ev), daemon=True).start()
 
@@ -2614,7 +2758,7 @@ def send_video_by_url(chat_id: int, url: str, user_id: int = None, reply_to_id: 
             log(f"cached video send: {str(e)[:80]}")
 
     label = t(uid, "loading")
-    wait_msg = bot.send_message(chat_id, f"<b>{label} 15%</b>", reply_to_message_id=reply_to_id, parse_mode="HTML")
+    wait_msg = bot.send_message(chat_id, f"<b>{label} 25%</b>", reply_to_message_id=reply_to_id, parse_mode="HTML")
     stop_ev = threading.Event()
     threading.Thread(target=safe_animate_percent, args=(chat_id, wait_msg.message_id, label, stop_ev), daemon=True).start()
 
@@ -2794,11 +2938,12 @@ def get_country_top_songs(country_code: str):
         for q in c_info.get("queries", [])[:4]:
             futs.append(FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[0], q, 10))
             futs.append(FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[1], q, 10))
-            futs.append(FAST_POOL.submit(_src_audius, q, 8))
+            futs.append(FAST_POOL.submit(_src_mp3party, q, 8))
+            futs.append(FAST_POOL.submit(_src_drivemusic, q, 8))
             futs.append(FAST_POOL.submit(_src_soundcloud, q, 8))
             futs.append(FAST_POOL.submit(_src_itunes, q, "UZ" if country_code == "uz" else "US", 10))
         try:
-            for fut in as_completed(futs, timeout=3.8):
+            for fut in as_completed(futs, timeout=2.5):
                 try:
                     for it in (fut.result() or []):
                         k = phon_key(it["title"])[:60]
@@ -2953,7 +3098,7 @@ def check_sub_cb(call: types.CallbackQuery):
 # 13. DIAGNOSTIKA (/diag — faqat admin)
 # ==========================================
 def run_diag(chat_id: int):
-    m = bot.send_message(chat_id, "🔬 <b>Diagnostika boshlandi... (~25s)</b>", parse_mode="HTML")
+    m = bot.send_message(chat_id, "🔬 <b>Diagnostika boshlandi... (~20s)</b>", parse_mode="HTML")
 
     def timed(fn):
         t0 = time.time()
@@ -2969,17 +3114,19 @@ def run_diag(chat_id: int):
         ("Hitmotop RU", lambda: _src_hitmotop_host(HITMOTOP_HOSTS[1], "shahzoda", 5)),
         ("MP3Party", lambda: _src_mp3party("shahzoda", 5)),
         ("Sefon", lambda: _src_sefon("shahzoda", 5)),
+        ("DriveMusic", lambda: _src_drivemusic("shahzoda", 5)),
+        ("Zaycev.net", lambda: _src_zaycev("shahzoda", 5)),
+        ("Muzmo.cc", lambda: _src_muzmo("shahzoda", 5)),
+        ("Vmuzike", lambda: _src_vmuzike("shahzoda", 5)),
         ("Audius", lambda: _src_audius("shahzoda", 5)),
-        ("SoundCloud qidiruv", lambda: _src_soundcloud("shahzoda", 5)),
-        ("YouTube qidiruv", lambda: _src_yt_flat("shahzoda", 5)),
-        ("iTunes", lambda: _src_itunes("shahzoda", "UZ", 5)),
-        ("Deezer", lambda: _src_deezer("shahzoda", 5)),
+        ("SoundCloud", lambda: _src_soundcloud("shahzoda", 5)),
+        ("YouTube", lambda: _src_yt_flat("shahzoda", 5)),
     ]
     yt_test = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
     def t_direct():
         for f_, a_ in ((_src_hitmotop_host, (HITMOTOP_HOSTS[0], "shahzoda", 3)), (_src_sefon, ("shahzoda", 3)),
-                       (_src_mp3party, ("shahzoda", 3)), (_src_audius, ("shahzoda", 3))):
+                       (_src_mp3party, ("shahzoda", 3)), (_src_drivemusic, ("shahzoda", 3))):
             items = f_(*a_)
             if items:
                 r = dl_direct(items[0])
@@ -3803,7 +3950,7 @@ def inline_music_search(inline_query: types.InlineQuery):
             continue
         if PUBLIC_URL:
             audio_url = make_inline_url(item)
-        elif item.get("source") == "direct" and url.startswith("http"):
+        elif item.get("source") in ("direct", "audius") and url.startswith("http"):
             audio_url = url
         else:
             continue
@@ -3850,7 +3997,7 @@ class WebHandler(BaseHTTPRequestHandler):
             if path.startswith("/a/"):
                 self._serve_audio(path[3:], head)
             else:
-                self._plain(200, b"OK - Tarona Bot v3.1", head)
+                self._plain(200, b"OK - Tarona Bot v3.3", head)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
@@ -3939,7 +4086,7 @@ if __name__ == "__main__":
     except Exception:
         pass
 
-    log(f"🚀 Tarona Bot v3.1 (curl_cffi={HAS_CFFI}) ishga tushdi.")
+    log(f"🚀 Tarona Bot v3.3 (curl_cffi={HAS_CFFI}) ishga tushdi.")
     while True:
         try:
             setup_bot_commands()
