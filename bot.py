@@ -74,7 +74,7 @@ SUPER_ADMIN_ID = int(os.environ.get("SUPER_ADMIN_ID", "0").strip() or 0)
 PORT = int(os.environ.get("PORT", "10000"))
 
 # Ixtiyoriy proksilar (bo'lmasa curl_cffi proksisiz ishlaydi)
-PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
+PROXY_URL = (os.environ.get("PROXY_URL") or os.environ.get("DEFAULT_PROXY") or "").strip() or None
 PROXY_UZ = os.environ.get("PROXY_UZ", "").strip() or PROXY_URL
 PROXY_US = os.environ.get("PROXY_US", "").strip() or PROXY_URL
 PROXY_EU = os.environ.get("PROXY_EU", "").strip() or PROXY_URL
@@ -140,6 +140,7 @@ UZ_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "uz-UZ,uz;q=0.9,ru-RU;q=0.8,en-US;q=0.7"
 }
+CFFI_PROFILES = ("chrome124", "chrome120", "chrome116", "safari17_0")
 
 HTTP = httpx.Client(
     http2=False,
@@ -167,12 +168,45 @@ def smart_get(url: str, params=None, headers=None, timeout: float = 4.0):
     hdrs = dict(UZ_HEADERS)
     if headers:
         hdrs.update(headers)
-    if HAS_CFFI:
+    if HAS_CFFI and cffi_requests:
+        proxies = {"http": px, "https": px} if px else None
+        for prof in (random.choice(CFFI_PROFILES), "chrome120"):
+            try:
+                r = cffi_requests.get(
+                    url,
+                    params=params,
+                    headers=hdrs,
+                    proxies=proxies,
+                    impersonate=prof,
+                    timeout=timeout,
+                    allow_redirects=True
+                )
+                if r.status_code == 200:
+                    return r
+            except Exception:
+                continue
+    try:
+        if px and not PROXY_ALL:
+            with httpx.Client(proxy=px, timeout=timeout, follow_redirects=True, headers=hdrs) as cl:
+                return cl.get(url, params=params)
+        return HTTP.get(url, params=params, headers=hdrs, timeout=timeout)
+    except Exception:
+        return None
+
+
+def smart_post(url: str, data=None, json_body=None, headers=None, timeout: float = 8.0):
+    """curl_cffi orqali POST so'rov (TikWM / Cobalt uchun), yiqilsa httpx ga o'tadi."""
+    px = get_proxy_for_url(url)
+    hdrs = dict(UZ_HEADERS)
+    if headers:
+        hdrs.update(headers)
+    if HAS_CFFI and cffi_requests:
         try:
             proxies = {"http": px, "https": px} if px else None
-            r = cffi_requests.get(
+            r = cffi_requests.post(
                 url,
-                params=params,
+                data=data,
+                json=json_body,
                 headers=hdrs,
                 proxies=proxies,
                 impersonate="chrome124",
@@ -186,8 +220,8 @@ def smart_get(url: str, params=None, headers=None, timeout: float = 4.0):
     try:
         if px and not PROXY_ALL:
             with httpx.Client(proxy=px, timeout=timeout, follow_redirects=True, headers=hdrs) as cl:
-                return cl.get(url, params=params)
-        return HTTP.get(url, params=params, headers=hdrs, timeout=timeout)
+                return cl.post(url, data=data, json=json_body)
+        return HTTP.post(url, data=data, json=json_body, headers=hdrs, timeout=timeout)
     except Exception:
         return None
 
@@ -497,7 +531,7 @@ def lang_keyboard():
 
 
 # ==========================================
-# 3. SUPABASE POSTGRESQL + RAM SINXRONIZATSIYA
+# 3. SUPABASE POSTGRESQL + RAM SINXRONIZATSIYA + USTUN MIGRATSIYASI
 # ==========================================
 DB_POOL = None
 
@@ -643,6 +677,54 @@ def init_and_load_supabase():
                     subscribed_at TEXT
                 );
             """)
+            # Eski Supabase jadvallardagi yetishmayotgan ustunlarni avtomatik qo'shish (column does not exist xatosini bartaraf etadi)
+            col_migrations = [
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_type TEXT DEFAULT 'private'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS lang TEXT DEFAULT 'uz'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INT DEFAULT 0",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_left INT DEFAULT 0",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_ts DOUBLE PRECISION DEFAULT 0",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active DOUBLE PRECISION DEFAULT 0",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS title TEXT DEFAULT 'Kanal'",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS channel_type TEXT DEFAULT 'public'",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS invite_link TEXT DEFAULT ''",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS target_limit INT DEFAULT 0",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS current_count INT DEFAULT 0",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS shown_count INT DEFAULT 0",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS stat_token TEXT DEFAULT ''",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS ad_type TEXT DEFAULT 'caption'",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS text TEXT DEFAULT ''",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS url TEXT DEFAULT ''",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'text'",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS media_file_id TEXT DEFAULT ''",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS max_views INT DEFAULT 0",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS current_views INT DEFAULT 0",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS clicks INT DEFAULT 0",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION DEFAULT 0",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_fallback INT DEFAULT 0",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_active INT DEFAULT 1",
+                "ALTER TABLE ads ADD COLUMN IF NOT EXISTS stat_token TEXT DEFAULT ''",
+                "ALTER TABLE admins ADD COLUMN IF NOT EXISTS name TEXT DEFAULT 'Admin'",
+                "ALTER TABLE favorites ADD COLUMN IF NOT EXISTS url TEXT DEFAULT ''",
+                "ALTER TABLE favorites ADD COLUMN IF NOT EXISTS title TEXT DEFAULT ''",
+                "ALTER TABLE favorites ADD COLUMN IF NOT EXISTS created_ts DOUBLE PRECISION DEFAULT 0",
+                "ALTER TABLE media_cache ADD COLUMN IF NOT EXISTS cache_id TEXT",
+                "ALTER TABLE media_cache ADD COLUMN IF NOT EXISTS file_id TEXT DEFAULT ''",
+                "ALTER TABLE media_cache ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'audio'",
+                "ALTER TABLE media_cache ADD COLUMN IF NOT EXISTS title TEXT DEFAULT ''",
+                "ALTER TABLE sub_logs ADD COLUMN IF NOT EXISTS channel_id TEXT DEFAULT ''",
+                "ALTER TABLE sub_logs ADD COLUMN IF NOT EXISTS user_id BIGINT DEFAULT 0",
+                "ALTER TABLE sub_logs ADD COLUMN IF NOT EXISTS first_name TEXT DEFAULT ''",
+                "ALTER TABLE sub_logs ADD COLUMN IF NOT EXISTS username TEXT DEFAULT ''",
+                "ALTER TABLE sub_logs ADD COLUMN IF NOT EXISTS subscribed_at TEXT DEFAULT ''",
+            ]
+            for m_sql in col_migrations:
+                try:
+                    cur.execute(m_sql)
+                except Exception:
+                    conn.rollback()
+
             if SUPER_ADMIN_ID:
                 cur.execute("INSERT INTO admins (user_id, name) VALUES (%s, %s) ON CONFLICT DO NOTHING", (SUPER_ADMIN_ID, "Super Admin"))
             conn.commit()
@@ -692,7 +774,7 @@ def init_and_load_supabase():
                 for r in cur.fetchall():
                     MEM["favorites"].setdefault(r[0], []).append({"url": r[1], "title": r[2], "created_ts": r[3] or 0})
 
-                cur.execute(f"SELECT cache_id, file_id, media_type, title FROM media_cache LIMIT {MAX_MEDIA_CACHE}")
+                cur.execute(f"SELECT cache_id, file_id, media_type, title FROM media_cache WHERE cache_id IS NOT NULL LIMIT {MAX_MEDIA_CACHE}")
                 for r in cur.fetchall():
                     _lru_set(MEM["media_cache"], r[0], (r[1], r[2], r[3]), MAX_MEDIA_CACHE)
                     nk = normalize_title_key(r[3])
@@ -1346,29 +1428,30 @@ def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, ti
     if headers:
         hdrs.update(headers)
 
-    # 1-usul: curl_cffi (Chrome brauzer TLS imzosi — Hitmotop/Sefon/MP3Party blokini ochadi)
-    if HAS_CFFI:
-        try:
-            with HTTP_DL_SEM:
-                proxies = {"http": px, "https": px} if px else None
-                r = cffi_requests.get(
-                    url,
-                    headers=hdrs,
-                    proxies=proxies,
-                    impersonate="chrome124",
-                    timeout=timeout,
-                    allow_redirects=True
-                )
-                ctype = (r.headers.get("content-type") or "").lower()
-                if r.status_code in (200, 206) and "text/html" not in ctype and "json" not in ctype:
-                    data = r.content
-                    if min_bytes <= len(data) <= MAX_TG_BYTES:
-                        with open(dest, "wb") as f:
-                            f.write(data)
-                        return True
-        except Exception as e:
-            log(f"cffi_dl [{url[:45]}]: {str(e)[:70]}")
-            safe_remove(dest)
+    # 1-usul: curl_cffi (Chrome/Safari brauzer TLS imzosi — Hitmotop/Sefon/MP3Party blokini ochadi)
+    if HAS_CFFI and cffi_requests:
+        proxies = {"http": px, "https": px} if px else None
+        for prof in (random.choice(CFFI_PROFILES), "chrome120"):
+            try:
+                with HTTP_DL_SEM:
+                    r = cffi_requests.get(
+                        url,
+                        headers=hdrs,
+                        proxies=proxies,
+                        impersonate=prof,
+                        timeout=timeout,
+                        allow_redirects=True
+                    )
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if r.status_code in (200, 206) and "text/html" not in ctype and "json" not in ctype:
+                        data = r.content
+                        if min_bytes <= len(data) <= MAX_TG_BYTES:
+                            with open(dest, "wb") as f:
+                                f.write(data)
+                            return True
+            except Exception as e:
+                log(f"cffi_dl [{url[:45]}]: {str(e)[:70]}")
+                safe_remove(dest)
 
     # 2-usul: httpx stream zaxira
     try:
@@ -1549,8 +1632,8 @@ def dl_cobalt(url: str, mode: str = "video"):
             headers["Authorization"] = f"Api-Key {COBALT_API_KEY}"
         payload = {"url": url, "downloadMode": "audio" if mode == "audio" else "auto",
                    "audioFormat": "mp3", "videoQuality": "720"}
-        r = HTTP.post(COBALT_API_URL, json=payload, headers=headers, timeout=8.0)
-        if r.status_code != 200:
+        r = smart_post(COBALT_API_URL, json_body=payload, headers=headers, timeout=8.0)
+        if not r or r.status_code != 200:
             return None
         data = r.json()
         dl = data.get("url")
@@ -1570,7 +1653,9 @@ def dl_cobalt(url: str, mode: str = "video"):
 
 def dl_tikwm(url: str, audio: bool = False):
     try:
-        r = HTTP.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"}, timeout=8.0)
+        r = smart_post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"}, timeout=8.0)
+        if not r:
+            return None
         d = (r.json() or {}).get("data") or {}
         link = d.get("music") if audio else (d.get("hdplay") or d.get("play"))
         if not link:
@@ -2425,8 +2510,6 @@ def _finish_100_and_delete(chat_id: int, msg_id: int, label: str, stop_ev: threa
         bot.delete_message(chat_id, msg_id)
     except Exception:
         pass
-
-
 # ==========================================
 # 11. MEDIA YUBORISH
 # ==========================================
