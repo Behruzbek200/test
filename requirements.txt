@@ -5,3 +5,4 @@ yt-dlp
 imageio-ffmpeg
 shazamio
 psycopg2-binary
+curl_cffi
