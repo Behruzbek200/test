@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-TARONA BOT v3 — Render Free uchun optimallashtirilgan musiqa / video yuklovchi bot.
-
-Asosiy g'oyalar:
-  * Keshdagi (file_id) qo'shiqlar ~0.1s da yuboriladi.
-  * Yangi qo'shiq: bir nechta manba PARALLEL poygada (direct MP3 -> SoundCloud -> YouTube/Piped).
-  * Hech bir bosqich "return" bilan to'xtamaydi: biri yiqilsa keyingisi ishlaydi.
-  * Transkodlash yo'q (m4a/mp3 to'g'ridan-to'g'ri yuboriladi) -> 0.1 CPU da ham tez.
-  * Inline rejim: Telegram audioni bevosita shu servisdan (/a/...) oladi.
-  * /diag (admin) — qaysi manba ishlayotganini ko'rsatadi.
+TARONA BOT v3.1 — Render Free uchun optimallashtirilgan global musiqa / video yuklovchi bot.
+- curl_cffi (Chrome brauzer emulyatsiyasi) bilan bloklanmaydigan qidiruv va yuklash
+- O'zbekiston + Rossiya + Turkiya + Qozog'iston + AQSH + Jahon manbalari
+- Keshdagi (file_id) qo'shiqlar ~0.1s da yuboriladi
+- Yangi qo'shiq: parallel poyga (Direct MP3 -> SoundCloud -> YouTube/Piped)
+- Inline rejim: Telegram audioni bevosita shu servisdan (/a/...) oladi
 """
 import os
 import re
@@ -35,6 +32,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutTimeout
 
 import httpx
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CFFI = True
+except Exception:
+    cffi_requests = None
+    HAS_CFFI = False
+
 from bs4 import BeautifulSoup
 import telebot
 from telebot import types, apihelper
@@ -46,7 +50,7 @@ from psycopg2 import pool
 
 try:
     import resource
-except Exception:  # Windows
+except Exception:
     resource = None
 
 # ==========================================
@@ -68,10 +72,16 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 SUPER_ADMIN_ID = int(os.environ.get("SUPER_ADMIN_ID", "0").strip() or 0)
 PORT = int(os.environ.get("PORT", "10000"))
-PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None          # YouTube/Instagram uchun (ixtiyoriy)
-PROXY_ALL = os.environ.get("PROXY_ALL", "0") == "1"                  # hamma so'rovni proxy orqali
+
+# Ixtiyoriy proksilar (bo'lmasa curl_cffi proksisiz ishlaydi)
+PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
+PROXY_UZ = os.environ.get("PROXY_UZ", "").strip() or PROXY_URL
+PROXY_US = os.environ.get("PROXY_US", "").strip() or PROXY_URL
+PROXY_EU = os.environ.get("PROXY_EU", "").strip() or PROXY_URL
+PROXY_ALL = os.environ.get("PROXY_ALL", "0") == "1"
+
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-COBALT_API_URL = os.environ.get("COBALT_API_URL", "").strip()        # o'zingizning cobalt instansiyangiz (ixtiyoriy)
+COBALT_API_URL = os.environ.get("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.environ.get("COBALT_API_KEY", "").strip()
 YT_CLIENTS = [c.strip() for c in os.environ.get("YT_CLIENTS", "").split(",") if c.strip()]
 PIPED_LIST = [p.strip().rstrip("/") for p in os.environ.get(
@@ -95,7 +105,6 @@ except Exception:
 os.makedirs("downloads/pre", exist_ok=True)
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 
-# shazamio/pydub "ffmpeg" nomini PATH dan qidiradi
 try:
     os.makedirs("/tmp/bin", exist_ok=True)
     _lnk = "/tmp/bin/ffmpeg"
@@ -105,7 +114,6 @@ try:
 except Exception:
     pass
 
-# YouTube/Instagram cookies (ixtiyoriy): COOKIES_TXT muhit o'zgaruvchisiga cookies.txt (Netscape) mazmunini qo'ying
 COOKIE_SRC = None
 _ck = os.environ.get("COOKIES_TXT", "").strip()
 if _ck:
@@ -142,11 +150,53 @@ HTTP = httpx.Client(
     headers=UZ_HEADERS
 )
 
-FAST_POOL = ThreadPoolExecutor(max_workers=40)    # qidiruv skraperlari
-STAGE_POOL = ThreadPoolExecutor(max_workers=30)   # yuklash bosqichlari
-DL_POOL = ThreadPoolExecutor(max_workers=20)      # oxirgi (leaf) yuklashlar
-JOB_POOL = ThreadPoolExecutor(max_workers=30)     # foydalanuvchi so'rovlari (bot threadlarini bo'shatadi)
-YT_SEM = threading.Semaphore(3)                   # yt-dlp (CPU og'ir)
+
+def get_proxy_for_url(target: str):
+    tl = (target or "").lower()
+    if any(x in tl for x in ("hitmotop", "sefon", "mp3party", "zaycev", "drivemusic")):
+        return PROXY_UZ
+    if any(x in tl for x in ("youtube", "youtu.be", "instagram", "tiktok", "facebook", "fb.watch", "threads", "snapchat", "pinterest", "pin.it", "likee")):
+        pool_px = [p for p in (PROXY_US, PROXY_EU) if p]
+        return random.choice(pool_px) if pool_px else None
+    return PROXY_URL if PROXY_ALL else None
+
+
+def smart_get(url: str, params=None, headers=None, timeout: float = 4.0):
+    """Avval curl_cffi (Chrome emulyatsiyasi) orqali so'rov yuboradi, yiqilsa httpx ga o'tadi."""
+    px = get_proxy_for_url(url)
+    hdrs = dict(UZ_HEADERS)
+    if headers:
+        hdrs.update(headers)
+    if HAS_CFFI:
+        try:
+            proxies = {"http": px, "https": px} if px else None
+            r = cffi_requests.get(
+                url,
+                params=params,
+                headers=hdrs,
+                proxies=proxies,
+                impersonate="chrome124",
+                timeout=timeout,
+                allow_redirects=True
+            )
+            if r.status_code == 200:
+                return r
+        except Exception:
+            pass
+    try:
+        if px and not PROXY_ALL:
+            with httpx.Client(proxy=px, timeout=timeout, follow_redirects=True, headers=hdrs) as cl:
+                return cl.get(url, params=params)
+        return HTTP.get(url, params=params, headers=hdrs, timeout=timeout)
+    except Exception:
+        return None
+
+
+FAST_POOL = ThreadPoolExecutor(max_workers=40)
+STAGE_POOL = ThreadPoolExecutor(max_workers=30)
+DL_POOL = ThreadPoolExecutor(max_workers=20)
+JOB_POOL = ThreadPoolExecutor(max_workers=30)
+YT_SEM = threading.Semaphore(3)
 HTTP_DL_SEM = threading.Semaphore(10)
 
 MAX_MEDIA_CACHE = 60_000
@@ -285,7 +335,7 @@ def parse_url_buttons_text(raw: str):
 # 2. KO'P TILLI MATNLAR & TOP DAVLATLAR
 # ==========================================
 TOP_COUNTRIES = [
-    {"code": "uz", "flag": "🇺🇿", "name_uz": "O'zbekiston TOP", "name_ru": "ТОП Узбекистан", "name_en": "Uzbekistan TOP", "queries": ["uzbek hit 2026", "jaloliddin ahmadaliyev", "hamdam sobirov", "ozoda nursaidova", "mister qaxa"]},
+    {"code": "uz", "flag": "🇺🇿", "name_uz": "O'zbekiston TOP", "name_ru": "ТОП Узбекистан", "name_en": "Uzbekistan TOP", "queries": ["uzbek hit 2026", "jaloliddin ahmadaliyev", "hamdam sobirov", "ozoda nursaidova", "shohruhxon"]},
     {"code": "world", "flag": "🌍", "name_uz": "Jahon TOP", "name_ru": "Мировой ТОП", "name_en": "Global TOP", "queries": ["global top hits 2026", "the weeknd", "billie eilish", "bruno mars", "taylor swift"]},
     {"code": "ru", "flag": "🇷🇺", "name_uz": "Rossiya TOP", "name_ru": "ТОП Россия", "name_en": "Russia TOP", "queries": ["русские хиты 2026", "miyagi", "anna asti", "macan", "jony"]},
     {"code": "tr", "flag": "🇹🇷", "name_uz": "Turkiya TOP", "name_ru": "ТОП Турция", "name_en": "Turkey TOP", "queries": ["turkce hit sarkilar 2026", "semicenk", "tarkan", "mabel matiz", "mustafa ceceli"]},
@@ -654,7 +704,7 @@ def init_and_load_supabase():
                     {"channel_id": r[0], "user_id": r[1], "first_name": r[2], "username": r[3], "subscribed_at": r[4]}
                     for r in cur.fetchall()
                 ]))
-        log(f"✅ Supabase RAM'ga yuklandi: {len(MEM['users'])} user, {len(MEM['media_cache'])} kesh.")
+        log(f"✅ Supabase RAM'ga yuklandi: {len(MEM['users'])} user, {len(MEM['media_cache'])} kesh. CFFI={HAS_CFFI}")
     except Exception as e:
         log(f"Supabase yuklash xatosi: {e}")
     finally:
@@ -738,7 +788,6 @@ def background_supabase_sync_worker():
 
 
 def cleanup_worker():
-    """Eski fayllar, RAM va keep-alive."""
     tick = 0
     while True:
         time.sleep(120)
@@ -751,7 +800,6 @@ def cleanup_worker():
                     os.remove(fp)
             if tick % 3 == 0:
                 gc.collect()
-            # keep-alive: Render free 15 daqiqa trafiksiz uxlab qoladi
             if PUBLIC_URL and tick % 4 == 0:
                 try:
                     HTTP.get(PUBLIC_URL + "/", timeout=8.0)
@@ -762,7 +810,7 @@ def cleanup_worker():
 
 
 # ==========================================
-# 4. AQLLI MOSLASH (lotin/kirill, imlo xatolari) VA QIDIRUV
+# 4. AQLLI MOSLASH (lotin/kirill, imlo xatolari) VA GLOBAL QIDIRUV
 # ==========================================
 CYR = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "j", "з": "z", "и": "i",
@@ -781,7 +829,6 @@ def translit_lat(s: str) -> str:
 
 
 def phon_key(s: str) -> str:
-    """Kirill/lotin, o'/ў, x/h, q/k kabi farqlarni tenglashtiradi -> taqqoslash uchun kalit."""
     s = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", (s or "").lower())
     s = translit_lat(s)
     s = re.sub(r"[ʻʼ‘’`'´]", "", s)
@@ -791,6 +838,12 @@ def phon_key(s: str) -> str:
     return " ".join(w for w in s.split() if w not in NOISE)
 
 
+def _clean_uz_query(q: str) -> str:
+    q = re.sub(r"[ʻʼ‘’`'´]", "", q)
+    q = re.sub(r"\(.*?\)|\[.*?\]", "", q)
+    return " ".join(q.split())
+
+
 def match_score(query: str, cand: str) -> float:
     qk, ck = phon_key(query), phon_key(cand)
     if not qk or not ck:
@@ -798,7 +851,7 @@ def match_score(query: str, cand: str) -> float:
     qt, ct = qk.split(), ck.split()
     hit = 0
     for a in qt:
-        if (len(a) >= 3 and a in ck) or any(SequenceMatcher(None, a, c).ratio() >= 0.82 for c in ct):
+        if (len(a) >= 3 and a in ck) or any(SequenceMatcher(None, a, c).ratio() >= 0.80 for c in ct):
             hit += 1
     overlap = hit / len(qt)
     ratio = SequenceMatcher(None, qk, ck).ratio()
@@ -824,13 +877,12 @@ def _latin_to_cyrillic_uz(text: str) -> str:
 
 
 def _resolve_lyrics_to_song_titles(query: str):
-    """Qo'shiq matnidan nomini topadi (lrclib, zaxira: genius)."""
     if len(query.split()) < 3:
         return []
     found = []
     try:
-        r = HTTP.get("https://lrclib.net/api/search", params={"q": query}, timeout=2.5)
-        if r.status_code == 200:
+        r = smart_get("https://lrclib.net/api/search", params={"q": query}, timeout=2.5)
+        if r and r.status_code == 200:
             for item in (r.json() or [])[:3]:
                 tn = (item.get("trackName") or "").strip()
                 an = (item.get("artistName") or "").strip()
@@ -842,8 +894,8 @@ def _resolve_lyrics_to_song_titles(query: str):
         pass
     if not found:
         try:
-            r2 = HTTP.get("https://genius.com/api/search/multi", params={"q": query}, timeout=2.5)
-            if r2.status_code == 200:
+            r2 = smart_get("https://genius.com/api/search/multi", params={"q": query}, timeout=2.5)
+            if r2 and r2.status_code == 200:
                 for sec in ((r2.json().get("response") or {}).get("sections") or []):
                     if sec.get("type") in ("song", "lyric"):
                         for hit in (sec.get("hits") or [])[:2]:
@@ -900,18 +952,10 @@ def yt_video_id(u: str):
 
 
 def need_proxy(target: str) -> bool:
-    if not PROXY_URL:
-        return False
-    if PROXY_ALL:
-        return True
-    tl = (target or "").lower()
-    if tl.startswith(("scsearch", "ytsearch")) or "soundcloud" in tl:
-        return False
-    return any(x in tl for x in ("youtube", "youtu.be", "instagram", "tiktok", "facebook", "fb.watch", "threads", "snapchat", "pinterest", "pin.it", "likee"))
+    return bool(get_proxy_for_url(target))
 
 
 class _CookieCopy:
-    """cookies.txt ni har chaqiruv uchun nusxalaydi (yt-dlp unga yozishi mumkin)."""
     def __enter__(self):
         self.p = None
         if COOKIE_SRC and os.path.exists(COOKIE_SRC):
@@ -929,11 +973,12 @@ class _CookieCopy:
 def ydl_common(target: str, cookie_path=None) -> dict:
     o = {
         "quiet": True, "no_warnings": True, "noprogress": True, "cachedir": False,
-        "socket_timeout": 10, "retries": 1, "fragment_retries": 1, "extractor_retries": 1,
+        "socket_timeout": 12, "retries": 2, "fragment_retries": 2, "extractor_retries": 2,
         "geo_bypass": True, "ffmpeg_location": FFMPEG_BIN, "http_headers": UZ_HEADERS,
     }
-    if need_proxy(target):
-        o["proxy"] = PROXY_URL
+    px = get_proxy_for_url(target)
+    if px:
+        o["proxy"] = px
     if cookie_path:
         o["cookiefile"] = cookie_path
     if YT_CLIENTS:
@@ -973,7 +1018,6 @@ def _cleanup_uid(uid: str):
 
 
 def ytdlp_fetch(url: str, mode: str = "audio", min_dur: int = 0):
-    """Bitta URL ni yuklaydi (transkodsiz). Natija: dict yoki None."""
     uid = secrets.token_hex(5)
     with YT_SEM:
         with _CookieCopy() as ck:
@@ -1031,7 +1075,7 @@ def ytdlp_fetch(url: str, mode: str = "audio", min_dur: int = 0):
     return res
 
 
-# ---------- Qidiruv manbalari ----------
+# ---------- Global Qidiruv Manbalari (UZ + RU + TR + KZ + US + World) ----------
 HITMOTOP_HOSTS = ["https://uz.hitmotop.com", "https://rus.hitmotop.com", "https://eu.hitmotop.com"]
 
 
@@ -1044,8 +1088,8 @@ def _mk_item(mp3, full, title, artist, dur_sec, dur_raw, referer, source="direct
 
 def _src_hitmotop_host(host: str, query: str, limit: int = 25):
     try:
-        r = HTTP.get(f"{host}/search?q={quote_plus(query)}", timeout=3.2)
-        if r.status_code != 200:
+        r = smart_get(f"{host}/search?q={quote_plus(query)}", headers={"Referer": f"{host}/"}, timeout=3.8)
+        if not r or r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
         out = []
@@ -1069,8 +1113,8 @@ def _src_hitmotop_host(host: str, query: str, limit: int = 25):
 
 def _src_mp3party(query: str, limit: int = 18):
     try:
-        r = HTTP.get(f"https://mp3party.net/search?q={quote_plus(query)}", timeout=3.2)
-        if r.status_code != 200:
+        r = smart_get(f"https://mp3party.net/search?q={quote_plus(query)}", headers={"Referer": "https://mp3party.net/"}, timeout=3.8)
+        if not r or r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
         out = []
@@ -1094,8 +1138,8 @@ def _src_mp3party(query: str, limit: int = 18):
 
 def _src_sefon(query: str, limit: int = 18):
     try:
-        r = HTTP.get(f"https://sefon.pro/search/{quote(query)}/", timeout=3.2)
-        if r.status_code != 200:
+        r = smart_get(f"https://sefon.pro/search/{quote(query)}/", headers={"Referer": "https://sefon.pro/"}, timeout=3.8)
+        if not r or r.status_code != 200:
             return []
         soup = BeautifulSoup(r.text, "html.parser")
         out = []
@@ -1119,9 +1163,9 @@ def _src_sefon(query: str, limit: int = 18):
 
 def _src_audius(query: str, limit: int = 12):
     try:
-        r = HTTP.get("https://discoveryprovider.audius.co/v1/tracks/search",
-                     params={"query": query, "app_name": "TaronaUzBot"}, timeout=3.2)
-        if r.status_code != 200:
+        r = smart_get("https://discoveryprovider.audius.co/v1/tracks/search",
+                      params={"query": query, "app_name": "TaronaUzBot"}, timeout=3.5)
+        if not r or r.status_code != 200:
             return []
         out = []
         for tr in (r.json().get("data") or [])[:limit]:
@@ -1148,9 +1192,9 @@ def _meta_item(prefix, ident, title, artist, dur):
 
 def _src_itunes(query: str, country: str = "UZ", limit: int = 12):
     try:
-        r = HTTP.get("https://itunes.apple.com/search",
-                     params={"term": query, "media": "music", "entity": "song", "country": country, "limit": limit}, timeout=3.0)
-        if r.status_code != 200:
+        r = smart_get("https://itunes.apple.com/search",
+                      params={"term": query, "media": "music", "entity": "song", "country": country, "limit": limit}, timeout=3.2)
+        if not r or r.status_code != 200:
             return []
         out = []
         for it in (r.json().get("results") or []):
@@ -1164,8 +1208,8 @@ def _src_itunes(query: str, country: str = "UZ", limit: int = 12):
 
 def _src_deezer(query: str, limit: int = 12):
     try:
-        r = HTTP.get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=3.0)
-        if r.status_code != 200:
+        r = smart_get(f"https://api.deezer.com/search?q={quote_plus(query)}&limit={limit}", timeout=3.2)
+        if not r or r.status_code != 200:
             return []
         out = []
         for d in (r.json().get("data") or []):
@@ -1178,7 +1222,6 @@ def _src_deezer(query: str, limit: int = 12):
 
 
 def _src_soundcloud(query: str, limit: int = 10):
-    """SoundCloud datacenter IP'dan ham yaxshi ishlaydi — ishonchli zaxira."""
     try:
         out = []
         for e in ytdlp_search_flat("scsearch", query, limit):
@@ -1218,7 +1261,7 @@ def _src_yt_flat(query: str, limit: int = 12):
         return []
 
 
-SRC_BONUS = {"direct": 25, "sc": 18, "yt": 6, "meta": 0}
+SRC_BONUS = {"direct": 25, "sc": 20, "yt": 10, "meta": 2}
 
 
 def search_music(query: str):
@@ -1238,24 +1281,25 @@ def search_music(query: str):
         (_src_hitmotop_host, (HITMOTOP_HOSTS[1], v0, 15)),
         (_src_hitmotop_host, (HITMOTOP_HOSTS[2], v0, 15)),
         (_src_mp3party, (v0, 18)), (_src_sefon, (v0, 18)),
-        (_src_soundcloud, (v0, 10)), (_src_audius, (v0, 12)),
-        (_src_itunes, (v0, "UZ", 12)), (_src_deezer, (v0, 12)), (_src_yt_flat, (v0, 12)),
+        (_src_soundcloud, (v0, 12)), (_src_audius, (v0, 12)),
+        (_src_itunes, (v0, "UZ", 10)), (_src_itunes, (v0, "US", 10)),
+        (_src_deezer, (v0, 12)), (_src_yt_flat, (v0, 12)),
     ]
     for v in variants[1:]:
         jobs += [(_src_hitmotop_host, (HITMOTOP_HOSTS[0], v, 18)), (_src_sefon, (v, 12)),
-                 (_src_soundcloud, (v, 8)), (_src_yt_flat, (v, 8))]
+                 (_src_soundcloud, (v, 10)), (_src_yt_flat, (v, 10))]
 
     futs = [FAST_POOL.submit(f, *a) for f, a in jobs]
     pool_, t0 = [], time.time()
     try:
-        for fut in as_completed(futs, timeout=3.4):
+        for fut in as_completed(futs, timeout=3.8):
             try:
                 items = fut.result() or []
             except Exception:
                 items = []
             for it in items:
                 pool_.append((_score_relevance(it["title"], variants) + SRC_BONUS.get(it.get("source"), 0), it))
-            if time.time() - t0 >= 1.6 and len(pool_) >= 18:
+            if time.time() - t0 >= 1.8 and len(pool_) >= 20:
                 break
     except FutTimeout:
         pass
@@ -1275,14 +1319,14 @@ def search_music(query: str):
 
     final = _dedupe(pool_)
 
-    if len(final) < 10:  # kamida 10 ta natija kafolati
+    if len(final) < 10:
         words = clean_q.split()
         fb = " ".join(words[:2]) if len(words) > 2 else clean_q
-        extra = [FAST_POOL.submit(_src_soundcloud, fb, 10), FAST_POOL.submit(_src_yt_flat, f"{fb} music", 12),
+        extra = [FAST_POOL.submit(_src_soundcloud, fb, 12), FAST_POOL.submit(_src_yt_flat, f"{fb} music", 12),
                  FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[0], fb, 15), FAST_POOL.submit(_src_deezer, fb, 15)]
         for ef in extra:
             try:
-                for it in (ef.result(timeout=3.0) or []):
+                for it in (ef.result(timeout=3.2) or []):
                     pool_.append((5 + SRC_BONUS.get(it.get("source"), 0), it))
             except Exception:
                 continue
@@ -1294,24 +1338,59 @@ def search_music(query: str):
 
 
 # ==========================================
-# 5. YUKLASH MOTORI (parallel poyga + zaxiralar + disk keshi)
+# 5. YUKLASH MOTORI (curl_cffi + parallel poyga + zaxiralar + disk keshi)
 # ==========================================
-def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, timeout: float = 12.0) -> bool:
+def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, timeout: float = 16.0) -> bool:
+    px = get_proxy_for_url(url)
+    hdrs = dict(UZ_HEADERS)
+    if headers:
+        hdrs.update(headers)
+
+    # 1-usul: curl_cffi (Chrome brauzer TLS imzosi — Hitmotop/Sefon/MP3Party blokini ochadi)
+    if HAS_CFFI:
+        try:
+            with HTTP_DL_SEM:
+                proxies = {"http": px, "https": px} if px else None
+                r = cffi_requests.get(
+                    url,
+                    headers=hdrs,
+                    proxies=proxies,
+                    impersonate="chrome124",
+                    timeout=timeout,
+                    allow_redirects=True
+                )
+                ctype = (r.headers.get("content-type") or "").lower()
+                if r.status_code in (200, 206) and "text/html" not in ctype and "json" not in ctype:
+                    data = r.content
+                    if min_bytes <= len(data) <= MAX_TG_BYTES:
+                        with open(dest, "wb") as f:
+                            f.write(data)
+                        return True
+        except Exception as e:
+            log(f"cffi_dl [{url[:45]}]: {str(e)[:70]}")
+            safe_remove(dest)
+
+    # 2-usul: httpx stream zaxira
     try:
         with HTTP_DL_SEM:
-            with HTTP.stream("GET", url, headers=headers or {}, timeout=httpx.Timeout(timeout, connect=5.0)) as r:
-                if r.status_code not in (200, 206):
-                    return False
-                ctype = (r.headers.get("content-type") or "").lower()
-                if "text/html" in ctype or "json" in ctype:
-                    return False
-                size = 0
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_bytes(65536):
-                        size += len(chunk)
-                        if size > MAX_TG_BYTES:
-                            raise ValueError("fayl juda katta")
-                        f.write(chunk)
+            client = httpx.Client(proxy=px, timeout=httpx.Timeout(timeout, connect=6.0), follow_redirects=True, headers=hdrs) if (px and not PROXY_ALL) else HTTP
+            try:
+                with client.stream("GET", url, headers=hdrs, timeout=httpx.Timeout(timeout, connect=6.0)) as r:
+                    if r.status_code not in (200, 206):
+                        return False
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if "text/html" in ctype or "json" in ctype:
+                        return False
+                    size = 0
+                    with open(dest, "wb") as f:
+                        for chunk in r.iter_bytes(65536):
+                            size += len(chunk)
+                            if size > MAX_TG_BYTES:
+                                raise ValueError("fayl juda katta")
+                            f.write(chunk)
+            finally:
+                if client is not HTTP:
+                    client.close()
         if size < min_bytes:
             safe_remove(dest)
             return False
@@ -1322,8 +1401,9 @@ def http_download(url: str, dest: str, headers=None, min_bytes: int = 30_000, ti
         return False
 
 
-def race(funcs, pool, timeout: float = 15.0):
-    """Funksiyalarni parallel ishga tushiradi; birinchi muvaffaqiyatli natijani qaytaradi."""
+def race(funcs, pool, timeout: float = 18.0):
+    if not funcs:
+        return None
     futs = [pool.submit(f) for f in funcs]
     winner = None
     try:
@@ -1354,12 +1434,32 @@ def race(funcs, pool, timeout: float = 15.0):
 
 
 def dl_direct(item: dict):
-    dest = f"downloads/{secrets.token_hex(5)}.mp3"
-    host = urlparse(item["url"])
-    referer = item.get("referer") or f"{host.scheme}://{host.netloc}/"
-    if http_download(item["url"], dest, headers={"Referer": referer, "Accept": "audio/mpeg,audio/*;q=0.9,*/*;q=0.8"}):
-        return {"path": dest, "title": item.get("raw_title") or item["title"], "performer": item.get("performer", ""),
-                "dur": item.get("dur_sec", 0), "ext": ".mp3", "src": "direct"}
+    urls_to_try = [item["url"]]
+    if "hitmotop.com" in item["url"]:
+        for dom in ("eu.hitmotop.com", "rus.hitmotop.com", "mp3.hitmotop.com"):
+            alt = re.sub(r"https?://[^/]+", f"https://{dom}", item["url"])
+            if alt not in urls_to_try:
+                urls_to_try.append(alt)
+
+    for u in urls_to_try:
+        dest = f"downloads/{secrets.token_hex(5)}.mp3"
+        host = urlparse(u)
+        referer = item.get("referer") or f"{host.scheme}://{host.netloc}/"
+        headers = {
+            "Referer": referer,
+            "Origin": f"{host.scheme}://{host.netloc}",
+            "Accept": "*/*",
+            "Accept-Encoding": "identity"
+        }
+        if http_download(u, dest, headers=headers, timeout=16.0):
+            return {
+                "path": dest,
+                "title": item.get("raw_title") or item["title"],
+                "performer": item.get("performer", ""),
+                "dur": item.get("dur_sec", 0),
+                "ext": ".mp3",
+                "src": "direct"
+            }
     return None
 
 
@@ -1370,10 +1470,10 @@ def find_direct_candidates(title: str, n: int = 3):
     futs = [FAST_POOL.submit(f, *a) for f, a in jobs]
     pool_ = []
     try:
-        for fut in as_completed(futs, timeout=3.0):
+        for fut in as_completed(futs, timeout=3.5):
             for it in (fut.result() or []):
                 sc = match_score(title, it["title"])
-                if sc >= 0.55:
+                if sc >= 0.45:
                     pool_.append((sc, it))
     except FutTimeout:
         pass
@@ -1392,15 +1492,14 @@ def dl_via_direct_search(item: dict):
     cands = find_direct_candidates(item["title"], 3)
     if not cands:
         return None
-    return race([lambda c=c: dl_direct(c) for c in cands], DL_POOL, timeout=13.0)
+    return race([lambda c=c: dl_direct(c) for c in cands], DL_POOL, timeout=15.0)
 
 
-# --- Piped (YouTube proksi API) ---
 def piped_streams(video_id: str):
     for inst in PIPED_LIST:
         try:
-            r = HTTP.get(f"{inst}/streams/{video_id}", timeout=5.0)
-            if r.status_code == 200:
+            r = smart_get(f"{inst}/streams/{video_id}", timeout=5.0)
+            if r and r.status_code == 200:
                 d = r.json()
                 if d.get("audioStreams") or d.get("videoStreams"):
                     return d
@@ -1441,7 +1540,6 @@ def dl_piped_video(url: str):
     return None
 
 
-# --- Cobalt (faqat o'zingizning instansiya / API kalit bo'lsa) ---
 def dl_cobalt(url: str, mode: str = "video"):
     if not COBALT_API_URL:
         return None
@@ -1470,7 +1568,6 @@ def dl_cobalt(url: str, mode: str = "video"):
     return None
 
 
-# --- TikTok zaxira (tikwm) ---
 def dl_tikwm(url: str, audio: bool = False):
     try:
         r = HTTP.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"}, timeout=8.0)
@@ -1494,7 +1591,6 @@ def dl_tikwm(url: str, audio: bool = False):
 
 
 def dl_yt_url(url: str):
-    """YouTube havolasi: yt-dlp -> Piped -> Cobalt."""
     r = ytdlp_fetch(url, "audio")
     if r:
         return r
@@ -1506,10 +1602,11 @@ def dl_sc_url(url: str):
 
 
 def dl_via_sc_search(item: dict):
-    ents = _src_soundcloud(item["title"], 6)
-    scored = sorted(((match_score(item["title"], e["title"]), e) for e in ents), key=lambda x: x[0], reverse=True)
-    for sc, e in scored[:2]:
-        if sc < 0.5:
+    q = _clean_uz_query(item["title"])
+    ents = _src_soundcloud(q, 8)
+    scored = sorted(((match_score(q, e["title"]), e) for e in ents), key=lambda x: x[0], reverse=True)
+    for sc, e in scored[:3]:
+        if sc < 0.35:
             break
         r = ytdlp_fetch(e["url"], "audio", min_dur=45)
         if r:
@@ -1518,10 +1615,11 @@ def dl_via_sc_search(item: dict):
 
 
 def dl_via_youtube_search(item: dict):
-    ents = _src_yt_flat(item["title"], 6)
-    scored = sorted(((match_score(item["title"], e["title"]), e) for e in ents), key=lambda x: x[0], reverse=True)
-    for sc, e in scored[:2]:
-        if sc < 0.5:
+    q = _clean_uz_query(item["title"])
+    ents = _src_yt_flat(q, 8)
+    scored = sorted(((match_score(q, e["title"]), e) for e in ents), key=lambda x: x[0], reverse=True)
+    for sc, e in scored[:3]:
+        if sc < 0.35:
             break
         r = dl_yt_url(e["url"])
         if r:
@@ -1541,30 +1639,35 @@ def dl_any_url_audio(url: str):
 
 
 def obtain_audio(item: dict):
-    url, src, title = item.get("url") or "", item.get("source") or "", item.get("title") or ""
+    url, src = item.get("url") or "", item.get("source") or ""
     if src == "extract_url":
         return race([lambda: dl_any_url_audio(url)], STAGE_POOL, timeout=50.0)
 
+    # 1-bosqich: Direct MP3 + SoundCloud parallel poygada (biri bloklansa ikkinchisi darhol tortadi)
     stage_a = []
     if src == "direct" and url.startswith("http"):
         stage_a.append(lambda: dl_direct(item))
+        stage_a.append(lambda: dl_via_sc_search(item))
     else:
         stage_a.append(lambda: dl_via_direct_search(item))
         if src == "sc":
             stage_a.append(lambda: dl_sc_url(url))
         elif src == "yt":
             stage_a.append(lambda: dl_yt_url(url))
-    res = race(stage_a, STAGE_POOL, timeout=15.0)
+        else:
+            stage_a.append(lambda: dl_via_sc_search(item))
+
+    res = race(stage_a, STAGE_POOL, timeout=18.0)
     if res:
         return res
 
-    stage_b = []
+    # 2-bosqich: YouTube + zaxira qidiruvlar
+    stage_b = [lambda: dl_via_youtube_search(item)]
     if src == "direct":
         stage_b.append(lambda: dl_via_direct_search(item))
     if src != "sc":
         stage_b.append(lambda: dl_via_sc_search(item))
-    stage_b.append(lambda: dl_via_youtube_search(item))
-    return race(stage_b, STAGE_POOL, timeout=24.0)
+    return race(stage_b, STAGE_POOL, timeout=25.0)
 
 
 # --- Disk keshi (LRU, baytlarda cheklangan) ---
@@ -1613,7 +1716,6 @@ def cache_file_put(key: str, res: dict):
 
 
 def fetch_audio(item: dict):
-    """Kesh -> poyga. Bir xil elementni bir vaqtda ikki marta yuklamaydi."""
     key = item_key(item)
     hit = cache_file_get(key)
     if hit:
@@ -1631,7 +1733,6 @@ def fetch_audio(item: dict):
 
 
 def prefetch_top_results(entries: list):
-    """Qidiruvdan keyin birinchi 3 ta direct trekni diskka oldindan yuklaydi."""
     def _warm(it):
         try:
             if not get_cached_media(f"aud:{it['url']}", it["title"]):
@@ -1829,7 +1930,7 @@ def get_all_targets():
 
 
 # ==========================================
-# 7. MAJBURIY OBUNA (RAM + fonda yangilash; xatoda foydalanuvchini qamamaydi)
+# 7. MAJBURIY OBUNA (RAM + fonda yangilash)
 # ==========================================
 def get_channels_ram():
     with MEM_LOCK:
@@ -1864,7 +1965,6 @@ def remove_channel(channel_id: str):
 
 
 def _check_single_channel_member(user_obj, ch: dict):
-    """(True|False|None, ch). None = tekshirib bo'lmadi (bot huquqi/tarmoq) -> foydalanuvchini to'smaymiz."""
     uid, cid, ctype = user_obj.id, ch["channel_id"], ch["channel_type"]
     if ctype == "request":
         with MEM_LOCK:
@@ -1916,7 +2016,7 @@ def check_subscription_fast(user_obj, force_fresh: bool = False):
             if entry:
                 ts, cached_not_sub = entry
                 if not cached_not_sub:
-                    if now - ts > 30.0:          # a'zo: darhol ruxsat, fonda yangilaymiz
+                    if now - ts > 30.0:
                         MEM["sub_ttl"][uid] = (now, cached_not_sub)
                         FAST_POOL.submit(_refresh_sub_in_bg, user_obj)
                     return []
@@ -2011,7 +2111,6 @@ def gate_user(message: types.Message) -> bool:
 
 
 def sub_gate_cb(call: types.CallbackQuery) -> bool:
-    """Callback uchun obuna tekshiruvi. True = davom etish mumkin."""
     uid = call.from_user.id
     if call.message.chat.type == "private":
         not_sub = check_subscription_fast(call.from_user)
@@ -2298,10 +2397,9 @@ def get_ad_button():
 
 
 # ==========================================
-# 10. YORDAMCHI: ISHLARNI ALOHIDA POOLGA BERISH, ANIMATSIYA
+# 10. YORDAMCHI: POOLGA BERISH VA ANIMATSIYA
 # ==========================================
 def submit_job(fn, *args, **kwargs):
-    """Og'ir ishlarni bot threadlaridan ajratadi va xatolarni logga yozadi."""
     def _run():
         try:
             fn(*args, **kwargs)
@@ -2355,7 +2453,6 @@ def send_audio_fast(chat_id: int, item: dict, user_id: int = None, reply_to_id: 
             markup.add(ad_btn)
         return markup
 
-    # 1) File_id keshi — deyarli 0 soniya
     cached = get_cached_media(cache_id, full_title if item.get("source") != "extract_url" else "")
     if cached:
         file_id, _, ctitle = cached
@@ -2615,10 +2712,10 @@ def get_country_top_songs(country_code: str):
             futs.append(FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[0], q, 10))
             futs.append(FAST_POOL.submit(_src_hitmotop_host, HITMOTOP_HOSTS[1], q, 10))
             futs.append(FAST_POOL.submit(_src_audius, q, 8))
-            futs.append(FAST_POOL.submit(_src_soundcloud, q, 6))
+            futs.append(FAST_POOL.submit(_src_soundcloud, q, 8))
             futs.append(FAST_POOL.submit(_src_itunes, q, "UZ" if country_code == "uz" else "US", 10))
         try:
-            for fut in as_completed(futs, timeout=3.5):
+            for fut in as_completed(futs, timeout=3.8):
                 try:
                     for it in (fut.result() or []):
                         k = phon_key(it["title"])[:60]
@@ -2773,7 +2870,7 @@ def check_sub_cb(call: types.CallbackQuery):
 # 13. DIAGNOSTIKA (/diag — faqat admin)
 # ==========================================
 def run_diag(chat_id: int):
-    m = bot.send_message(chat_id, "🔬 <b>Diagnostika boshlandi... (~30s)</b>", parse_mode="HTML")
+    m = bot.send_message(chat_id, "🔬 <b>Diagnostika boshlandi... (~25s)</b>", parse_mode="HTML")
 
     def timed(fn):
         t0 = time.time()
@@ -2857,10 +2954,11 @@ def run_diag(chat_id: int):
         fc_n = len(FILE_CACHE)
     lines += [
         "\n<b>⚙️ Muhit:</b>",
+        f"curl_cffi (Chrome): {'✅ Faol' if HAS_CFFI else '❌ Yo`q'}",
         f"RAM: {ram}",
         f"Disk keshi: {fc_n} ta / {fc_mb} MB (limit {FILE_CACHE_MAX // (1024 * 1024)} MB)",
-        f"PUBLIC_URL: {'✅ ' + esc(PUBLIC_URL) if PUBLIC_URL else '❌ yo`q (inline uchun kerak)'}",
-        f"Proxy: {'✅' if PROXY_URL else '—'} | Cookies: {'✅' if COOKIE_SRC else '—'} | Cobalt: {'✅' if COBALT_API_URL else '—'}",
+        f"PUBLIC_URL: {'✅ ' + esc(PUBLIC_URL) if PUBLIC_URL else '❌ yo`q'}",
+        f"Proxy UZ/US/EU: {'✅' if PROXY_UZ else '—'} / {'✅' if PROXY_US else '—'} / {'✅' if PROXY_EU else '—'}",
         f"ffmpeg: {'✅' if os.path.exists(FFMPEG_BIN) else '❌'} | yt-dlp: {esc(getattr(yt_dlp.version, '__version__', '?'))}",
     ]
     if ERRLOG:
@@ -3669,7 +3767,7 @@ class WebHandler(BaseHTTPRequestHandler):
             if path.startswith("/a/"):
                 self._serve_audio(path[3:], head)
             else:
-                self._plain(200, b"OK - Tarona Bot", head)
+                self._plain(200, b"OK - Tarona Bot v3.1", head)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
@@ -3747,16 +3845,27 @@ def start_web_server():
 # 18. ISHGA TUSHIRISH
 # ==========================================
 if __name__ == "__main__":
-    threading.Thread(target=start_web_server, daemon=True).start()   # Render portni darhol ko'rishi uchun birinchi
+    threading.Thread(target=start_web_server, daemon=True).start()
     init_and_load_supabase()
     threading.Thread(target=background_supabase_sync_worker, daemon=True).start()
     threading.Thread(target=cleanup_worker, daemon=True).start()
-    log("🚀 Tarona Bot v3 ishga tushdi.")
+
+    try:
+        bot.remove_webhook()
+        time.sleep(1)
+    except Exception:
+        pass
+
+    log(f"🚀 Tarona Bot v3.1 (curl_cffi={HAS_CFFI}) ishga tushdi.")
     while True:
         try:
             setup_bot_commands()
             bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True,
                                  allowed_updates=telebot.util.update_types)
         except Exception as err:
-            log(f"Qayta ulanilmoqda ({err})...")
-            time.sleep(3)
+            if "409" in str(err):
+                log("⚠️ 409 Conflict — eski nusxa o'chishini 10s kutamiz...")
+                time.sleep(10)
+            else:
+                log(f"Qayta ulanilmoqda ({err})...")
+                time.sleep(3)
